@@ -67,6 +67,13 @@ _SBOM_PATH: Final = "sboms/cedarpy.cyclonedx.json"
 
 MAX_BUNDLE_TEXT_BYTES: Final = 256 * 1024
 
+TEXT_CANONICALIZATION: Final = "miku-text-lf/1"
+"""Version of the bundle text canonicalization rule; part of the revision.
+
+``/1`` (Milestone 3.3): CRLF and then any remaining bare CR become LF. Nothing
+else changes. See ``canonical_bundle_text``.
+"""
+
 _RESOURCE: Final = TypeAdapter(Resource)
 _REVISION: Final = TypeAdapter(Revision)
 _IDENTIFIER: Final = TypeAdapter(Identifier)
@@ -166,9 +173,33 @@ class PolicyLoadError(Exception):
         super().__init__(code)
 
 
+def canonical_bundle_text(text: str) -> str:
+    """Return ``text`` with line endings canonicalized to LF (``TEXT_CANONICALIZATION``).
+
+    Security-sensitive (M3.3). The same schema or policy must have one revision
+    whether a checkout stores it with LF or CRLF. CRLF becomes LF, then any
+    remaining bare CR becomes LF. Every other character, including spaces,
+    tabs, comments, a byte-order mark, and other Unicode line separators, is
+    preserved, so any other edit still changes the revision. The engine parses
+    exactly this canonical text, so the revision always describes what is
+    enforced. A CR or LF inside a Cedar string literal is affected too; such a
+    literal can never equal a Miku identifier, path key, or context value,
+    because none of those can contain CR or LF.
+    """
+    if not isinstance(text, str):
+        raise TypeError("bundle text must be str")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _decode_bundle_bytes(data: bytes) -> str:
+    """Strict UTF-8 decode followed by line-ending canonicalization."""
+    return canonical_bundle_text(data.decode("utf-8", errors="strict"))
+
+
 def default_schema_text() -> str:
-    """Return the packaged Miku Cedar schema text."""
-    return files("miku.policy").joinpath("miku.cedarschema").read_text(encoding="utf-8")
+    """Return the packaged Miku Cedar schema text, strictly decoded and canonical."""
+    data = files("miku.policy").joinpath("miku.cedarschema").read_bytes()
+    return _decode_bundle_bytes(data)
 
 
 def compute_policy_revision(
@@ -181,19 +212,23 @@ def compute_policy_revision(
 ) -> str:
     """Return ``sha256:<hex>`` over a canonical encoding of the bundle and engine.
 
-    The encoding is canonical JSON (sorted keys, no whitespace, ASCII escapes) of
-    the exact schema text, exact policy text, binding version, cedarpy version and
-    Cedar core engine version. A change to any of the five (including whitespace
-    or comments) changes the revision, and no concatenation ambiguity exists
-    between fields.
+    The schema and policy text are first canonicalized with
+    ``canonical_bundle_text`` (CRLF and bare CR become LF; nothing else
+    changes). The encoding is canonical JSON (sorted keys, no whitespace, ASCII
+    escapes) of the canonical schema text, canonical policy text, binding
+    version, text canonicalization version, cedarpy version and Cedar core
+    engine version. A change to any of them other than a line-ending
+    representation (including spaces, tabs or comments) changes the revision,
+    and no concatenation ambiguity exists between fields.
     """
     payload = json.dumps(
         {
             "binding": binding_version,
             "cedar_engine": cedar_engine_version,
             "cedarpy": cedarpy_version,
-            "policies": policies_text,
-            "schema": schema_text,
+            "policies": canonical_bundle_text(policies_text),
+            "schema": canonical_bundle_text(schema_text),
+            "text": TEXT_CANONICALIZATION,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -492,7 +527,7 @@ def _read_bounded_text(path: Path) -> str:
             data = source.read(MAX_BUNDLE_TEXT_BYTES + 1)
         if len(data) > MAX_BUNDLE_TEXT_BYTES:
             raise PolicyLoadError("bundle_unreadable")
-        return data.decode("utf-8", errors="strict")
+        return _decode_bundle_bytes(data)
     except PolicyLoadError:
         raise
     except (OSError, UnicodeError, ValueError):
@@ -503,12 +538,21 @@ def _read_bounded_text(path: Path) -> str:
 class CedarPolicyBundle:
     """Immutable schema and policy text. Construction does not validate it.
 
-    Only ``CedarPolicyEngine`` validates a bundle; an unvalidated bundle grants
-    nothing on its own.
+    String fields are stored in canonical form (``canonical_bundle_text``), so a
+    bundle built in memory and one loaded from LF or CRLF files are equal and
+    have the same revision. Only ``CedarPolicyEngine`` validates a bundle; an
+    unvalidated bundle grants nothing on its own.
     """
 
     schema_text: str
     policies_text: str
+
+    def __post_init__(self) -> None:
+        # Non-string fields are left for CedarPolicyEngine to reject.
+        for name in ("schema_text", "policies_text"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                object.__setattr__(self, name, canonical_bundle_text(value))
 
     @classmethod
     def from_files(
@@ -523,7 +567,7 @@ class CedarPolicyBundle:
         if schema_path is None:
             try:
                 schema = default_schema_text()
-            except (OSError, UnicodeError, ValueError):
+            except (OSError, UnicodeError, ValueError, TypeError):
                 raise PolicyLoadError("bundle_unreadable") from None
         else:
             schema = _read_bounded_text(schema_path)
@@ -605,6 +649,9 @@ class CedarPolicyEngine:
             isinstance(bundle.schema_text, str) and isinstance(bundle.policies_text, str)
         ):
             raise PolicyLoadError("bundle_unreadable")
+        # Parse, validate and hash one canonical text (idempotent for bundles).
+        schema_text = canonical_bundle_text(bundle.schema_text)
+        policies_text = canonical_bundle_text(bundle.policies_text)
         scope: frozenset[str] | None = None
         if workspace_ids is not None:
             if isinstance(workspace_ids, str) or not all(
@@ -616,7 +663,7 @@ class CedarPolicyEngine:
                 raise PolicyLoadError("workspace_scope_invalid")
         cedarpy_version, engine_version = installed_engine_versions()
         try:
-            schema = cedarpy.Schema.from_str(bundle.schema_text)
+            schema = cedarpy.Schema.from_str(schema_text)
         except Exception:
             raise PolicyLoadError("schema_invalid") from None
         # Before any probe: the probes use `action == ...` and cannot see an
@@ -634,28 +681,28 @@ class CedarPolicyEngine:
         if not (self._probe_evaluation() and self._probe_action_independence()):
             raise PolicyLoadError("schema_binding_mismatch")
         try:
-            policies = cedarpy.PolicySet.from_str(bundle.policies_text)
+            policies = cedarpy.PolicySet.from_str(policies_text)
         except Exception:
             raise PolicyLoadError("policy_invalid") from None
         try:
-            validation = cedarpy.validate_policies(bundle.policies_text, schema)
+            validation = cedarpy.validate_policies(policies_text, schema)
             policies_ok = validation.validation_passed is True and not validation.errors
         except Exception:
             policies_ok = False
         if not policies_ok:
             raise PolicyLoadError("policy_validation_failed")
-        if policies_have_templates(bundle.policies_text):
+        if policies_have_templates(policies_text):
             raise PolicyLoadError("policy_template_unsupported")
-        if not policies_are_case_normalized(bundle.policies_text):
+        if not policies_are_case_normalized(policies_text):
             raise PolicyLoadError("policy_not_case_normalized")
-        literal_failure = resource_literal_failure(bundle.policies_text, scope)
+        literal_failure = resource_literal_failure(policies_text, scope)
         if literal_failure is not None:
             raise PolicyLoadError(literal_failure)
         self._policies = policies
         self._revision: str = _REVISION.validate_python(
             compute_policy_revision(
-                bundle.schema_text,
-                bundle.policies_text,
+                schema_text,
+                policies_text,
                 cedarpy_version=cedarpy_version,
                 cedar_engine_version=engine_version,
             )

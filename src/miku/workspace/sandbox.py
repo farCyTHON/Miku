@@ -68,6 +68,18 @@ class RestrictedWorkspace:
             self._handles.close()
             raise
 
+    @property
+    def root_identity(self) -> tuple[int, int, int]:
+        """The pinned root directory's filesystem identity, captured at open time.
+
+        Read-only trusted input for startup integrity verification (M4.2): the
+        ``(volume serial, file index high, file index low)`` tuple obtained from
+        the pinned handle when the workspace was opened. This is the same
+        immutable value ``_execute`` re-verifies on every operation; exposing it
+        performs no filesystem access and grants no mutable state access.
+        """
+        return self._identity
+
     def __enter__(self) -> Self:
         return self
 

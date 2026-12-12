@@ -163,7 +163,7 @@ strict validator, so `resource.pathKey` on a `list_files` rule needs `resource i
 - Load policies and schema from controlled files.
 - Validate the complete bundle before activation.
 - If validation fails, do not activate it.
-- Calculate and record a policy bundle hash/revision. Since Milestone 3.1 it covers the schema text, the policy text, the binding version, the cedarpy version, and the Cedar core engine version (ADR-024).
+- Calculate and record a policy bundle hash/revision. Since Milestone 3.1 it covers the schema text, the policy text, the binding version, the cedarpy version, and the Cedar core engine version (ADR-024). Since Milestone 3.3 the schema and policy text are line-ending canonical (CRLF and bare CR become LF, nothing else changes) before they are parsed or hashed, and the canonicalization version `miku-text-lf/1` is part of the revision (ADR-031).
 - A permit records the policy revision under which it was approved.
 - If the active policy revision changes before execution, require re-evaluation; for this MVP, invalidate pending permits on policy revision change.
 - Do not allow the TUI to edit and hot-reload raw policy text until validation, atomic activation, rollback, and audit are implemented.

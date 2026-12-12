@@ -82,11 +82,31 @@ load (M3-01). The revision includes the cedarpy and Cedar engine versions (M3-03
 Incompatible schemas fail at load (M3-02). The resource model is canonical
 (M3-10, ADR-026). Production is still deny-all. See `MILESTONE_3_1.md`.
 
+**Milestone 3.2 (2026-12-03):** schema action hierarchies, unlinked templates and
+malformed workspace literals are rejected at load; engine state is set once
+(ADR-027 to ADR-030). See `MILESTONE_3_2.md`.
+
+**Milestone 3.3 pre-Milestone 4 hardening (2026-12-12):** policy revisions are
+line-ending canonical (ADR-031); bearer tokens follow a URL-safe ASCII grammar and
+malformed input is HTTP 401 instead of 500 (ADR-032); the SDK-private session
+accessor is isolated and pinned by a canary (ADR-033); direct runtime dependencies
+are declared (ADR-034); ADR-026 now records the real merge history. The suite is
+green again. Production is still deny-all. See `MILESTONE_3_3.md`.
+
 ## Milestone 4 — Approval queue and permits
 - Add pending review state for writes.
 - Implement canonical request serialization and request hash.
 - Implement short-lived opaque permits, stored secret hashes, atomic consumption, revocation, and replay protection.
 - Re-evaluate required context immediately before execution.
+- **Prerequisite (ADR-035):** `write_file` must require a fresh policy Allow *and*
+  atomic consumption of a valid permit inside `ToolExecutor`. A policy Allow alone
+  must never execute a write. Production stays deny-all until permits, durable
+  audit and tool fingerprints are all in place.
+- Decide before coding: canonical request format and version; which resource
+  identity a permit binds (exact spelling, `pathKey`, resource type); storage and
+  redaction of pending write content; permit store, transactions and restart
+  behavior; where consumption sits relative to the staged-write commit; operator
+  authentication separate from the MCP bearer token.
 
 **Exit gate:** exact approval succeeds; changed args, session, workspace, policy revision, tool fingerprint, expired permit, and replay all fail; concurrent consume test proves at most one winner.
 

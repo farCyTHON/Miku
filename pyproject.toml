@@ -8,7 +8,18 @@ version = "0.1.0"
 description = "Engineering foundation for a local policy-enforcing MCP tool gateway"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.14.4,<3", "mcp==2.3.0", "cedarpy==4.12.2"]
+# Every package imported directly by src/miku is declared here, even when mcp
+# also requires it (M3.3). mcp and cedarpy stay exactly pinned: the gateway reads
+# one SDK-private attribute and the Cedar adapter is verified against one release.
+dependencies = [
+    "pydantic>=2.14.4,<3",
+    "mcp==2.3.0",
+    "cedarpy==4.12.2",
+    "anyio>=4.16.0,<5",
+    "starlette>=1.10.0,<2",
+    "uvicorn>=0.55.0,<1",
+    "httpx2>=2.17.0,<3",
+]
 
 [project.scripts]
 miku = "miku.app:main"
@@ -35,7 +46,7 @@ only-include = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit", "tests/integration", "tests/security"]
+testpaths = ["tests/unit", "tests/integration", "tests/security", "tests/compatibility", "tests/storage", "tests/integrity"]
 addopts = ["--strict-config", "--strict-markers", "--import-mode=importlib"]
 filterwarnings = ["error"]
 

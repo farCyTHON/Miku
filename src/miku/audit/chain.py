@@ -1,0 +1,462 @@
+"""Append-only, hash-chained audit events (M4.1, spec section 12).
+
+Security-sensitive. The chain is unkeyed in Milestone 4 (D-7): it detects accidental
+corruption and naive edits, not a full rewrite by a same-user attacker. Every event
+is a typed, frozen payload serialized with MJ1; the event hash covers the raw
+previous-hash bytes concatenated with the canonical event document through the
+single domain-separated helper ``canonical.audit_event_digest``. No secret, token,
+credential or write content ever enters a payload (spec 12.4).
+"""
+
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Annotated
+from uuid import uuid4
+
+from pydantic import StringConstraints, TypeAdapter, ValidationError
+
+from miku.domain import canonical
+from miku.domain.models import StrictModel
+from miku.domain.permits import (
+    AttemptError,
+    CancelReason,
+    OutcomeSource,
+    PermitUnavailableReason,
+    RevokeReason,
+)
+
+
+class AuditEventType(StrEnum):
+    """The closed event vocabulary of spec section 12.2."""
+
+    BOOT_STARTED = "boot_started"
+    BOOT_STOPPED = "boot_stopped"
+    RECOVERY_STARTED = "recovery_started"
+    RECOVERY_COMPLETED = "recovery_completed"
+    WORKSPACE_INSTANCE_REGISTERED = "workspace_instance_registered"
+    WORKSPACE_INSTANCE_MISMATCH = "workspace_instance_mismatch"
+    TOOL_FINGERPRINTS_VERIFIED = "tool_fingerprints_verified"
+    TOOL_FINGERPRINT_MISMATCH = "tool_fingerprint_mismatch"
+    REQUEST_RECEIVED = "request_received"
+    REQUEST_REJECTED = "request_rejected"
+    POLICY_DECIDED = "policy_decided"
+    POLICY_REVISION_MISMATCH = "policy_revision_mismatch"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_REQUEST_DEDUPLICATED = "approval_request_deduplicated"
+    APPROVAL_QUEUE_FULL = "approval_queue_full"
+    APPROVAL_GRANTED = "approval_granted"
+    APPROVAL_REJECTED = "approval_rejected"
+    APPROVAL_EXPIRED = "approval_expired"
+    APPROVAL_CANCELLED = "approval_cancelled"
+    PERMIT_ISSUED = "permit_issued"
+    PERMIT_RESERVED = "permit_reserved"
+    PERMIT_UNAVAILABLE = "permit_unavailable"
+    PERMIT_EXPIRED = "permit_expired"
+    PERMIT_REVOKED = "permit_revoked"
+    REVOKE_TOO_LATE = "revoke_too_late"
+    COMMIT_ISSUED = "commit_issued"
+    EXECUTION_COMMITTED = "execution_committed"
+    EXECUTION_FAILED = "execution_failed"
+    EXECUTION_INDETERMINATE = "execution_indeterminate"
+    ATTEMPT_ANNOTATED = "attempt_annotated"
+    STAGING_ORPHAN_FOUND = "staging_orphan_found"
+    STAGING_ORPHAN_DELETED = "staging_orphan_deleted"
+    OPERATOR_LOGIN_SUCCEEDED = "operator_login_succeeded"
+    OPERATOR_LOGIN_FAILED = "operator_login_failed"
+    OPERATOR_LOGOUT = "operator_logout"
+    OPERATOR_SESSION_EXPIRED = "operator_session_expired"
+    OPERATOR_ACCESS_DENIED = "operator_access_denied"
+    AUDIT_VERIFIED = "audit_verified"
+
+
+class ActorKind(StrEnum):
+    EXECUTOR = "executor"
+    OPERATOR = "operator"
+    SYSTEM = "system"
+    RECOVERY = "recovery"
+
+
+# --- Typed payloads. Empty payloads are deliberate: the row columns already carry
+# the bound identity, and nothing beyond the closed fields below may be audited. ---
+
+
+class EmptyPayload(StrictModel):
+    """An intentionally empty event payload."""
+
+
+class BootStartedPayload(StrictModel):
+    gateway_id: str
+    workspace_id: str
+    workspace_instance_id: str
+    policy_revision: str
+    tool_set_fingerprint: str
+
+
+class ApprovalCancelledPayload(StrictModel):
+    reason: CancelReason
+
+
+class PermitUnavailablePayload(StrictModel):
+    reason: PermitUnavailableReason
+
+
+class PermitRevokedPayload(StrictModel):
+    reason: RevokeReason
+
+
+class PermitReservedPayload(StrictModel):
+    attempt_id: str
+
+
+class CommitIssuedPayload(StrictModel):
+    attempt_id: str
+
+
+class ExecutionCommittedPayload(StrictModel):
+    attempt_id: str
+    outcome_source: OutcomeSource
+
+
+class ExecutionFailedPayload(StrictModel):
+    attempt_id: str
+    outcome_source: OutcomeSource
+    error_code: AttemptError
+
+
+class ExecutionIndeterminatePayload(StrictModel):
+    attempt_id: str
+    outcome_source: OutcomeSource
+
+
+class WorkspaceMismatchReason(StrEnum):
+    """Why a boot's workspace does not match the durable registry (M4.2)."""
+
+    IDENTITY_MISMATCH = "identity_mismatch"
+    PATH_MISMATCH = "path_mismatch"
+    IDENTITY_AND_PATH_MISMATCH = "identity_and_path_mismatch"
+
+
+class WorkspaceInstanceRegisteredPayload(StrictModel):
+    """A verified workspace instance was recorded for the first time (M4.2)."""
+
+    workspace_id: str
+    workspace_instance_id: str
+
+
+class WorkspaceInstanceMismatchPayload(StrictModel):
+    """Startup refused a replaced, recreated or moved workspace (M4.2).
+
+    Digests only: the registry row already holds the recorded path durably, and
+    the operator knows the configured path; neither needs to be repeated here.
+    """
+
+    workspace_id: str
+    reason: WorkspaceMismatchReason
+    registered_instance_id: str
+    actual_instance_id: str
+
+
+class ToolFingerprintsVerifiedPayload(StrictModel):
+    """The advertised and enforced tool contracts match the trusted manifest."""
+
+    tool_set_fingerprint: str
+
+
+class ToolFingerprintMismatchPayload(StrictModel):
+    """Startup refused because the live contract differs from the manifest."""
+
+    expected_tool_set_fingerprint: str
+    actual_tool_set_fingerprint: str
+    mismatched_tools: tuple[str, ...]
+
+
+AuditPayload = (
+    EmptyPayload
+    | BootStartedPayload
+    | ApprovalCancelledPayload
+    | PermitUnavailablePayload
+    | PermitRevokedPayload
+    | PermitReservedPayload
+    | CommitIssuedPayload
+    | ExecutionCommittedPayload
+    | ExecutionFailedPayload
+    | ExecutionIndeterminatePayload
+    | WorkspaceInstanceRegisteredPayload
+    | WorkspaceInstanceMismatchPayload
+    | ToolFingerprintsVerifiedPayload
+    | ToolFingerprintMismatchPayload
+)
+
+# Only the event types on paths that exist in M4.1 have payload models. Appending
+# any other type is rejected; later milestones extend this mapping together with
+# the paths that produce those events, exactly as spec 12.8 requires.
+PAYLOAD_MODELS: dict[AuditEventType, type[AuditPayload]] = {
+    AuditEventType.BOOT_STARTED: BootStartedPayload,
+    AuditEventType.APPROVAL_REQUEST_DEDUPLICATED: EmptyPayload,
+    AuditEventType.APPROVAL_EXPIRED: EmptyPayload,
+    AuditEventType.APPROVAL_CANCELLED: ApprovalCancelledPayload,
+    AuditEventType.PERMIT_RESERVED: PermitReservedPayload,
+    AuditEventType.PERMIT_UNAVAILABLE: PermitUnavailablePayload,
+    AuditEventType.PERMIT_EXPIRED: EmptyPayload,
+    AuditEventType.PERMIT_REVOKED: PermitRevokedPayload,
+    AuditEventType.REVOKE_TOO_LATE: EmptyPayload,
+    AuditEventType.COMMIT_ISSUED: CommitIssuedPayload,
+    AuditEventType.EXECUTION_COMMITTED: ExecutionCommittedPayload,
+    AuditEventType.EXECUTION_FAILED: ExecutionFailedPayload,
+    AuditEventType.EXECUTION_INDETERMINATE: ExecutionIndeterminatePayload,
+    AuditEventType.AUDIT_VERIFIED: EmptyPayload,
+    # M4.2 startup-integrity events.
+    AuditEventType.WORKSPACE_INSTANCE_REGISTERED: WorkspaceInstanceRegisteredPayload,
+    AuditEventType.WORKSPACE_INSTANCE_MISMATCH: WorkspaceInstanceMismatchPayload,
+    AuditEventType.TOOL_FINGERPRINTS_VERIFIED: ToolFingerprintsVerifiedPayload,
+    AuditEventType.TOOL_FINGERPRINT_MISMATCH: ToolFingerprintMismatchPayload,
+}
+
+_UuidText = TypeAdapter(
+    Annotated[
+        str,
+        StringConstraints(
+            pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        ),
+    ]
+)
+_ShortId = TypeAdapter(Annotated[str, StringConstraints(min_length=1, max_length=128)])
+
+
+class ChainFailure(StrEnum):
+    GENESIS_MISMATCH = "genesis_mismatch"
+    SEQUENCE_GAP = "sequence_gap"
+    PREV_HASH_MISMATCH = "prev_hash_mismatch"
+    EVENT_HASH_MISMATCH = "event_hash_mismatch"
+    PAYLOAD_INVALID = "payload_invalid"
+    EVENT_TYPE_UNKNOWN = "event_type_unknown"
+
+
+@dataclass(frozen=True)
+class ChainVerificationError(Exception):
+    """Startup chain verification failure: failing sequence and a closed reason."""
+
+    seq: int
+    reason: ChainFailure
+
+    def __str__(self) -> str:
+        return f"audit chain invalid at seq {self.seq}: {self.reason}"
+
+
+@dataclass(frozen=True)
+class ChainVerification:
+    """Result of a successful full-chain verification."""
+
+    events: int
+    head_hash: str | None
+
+
+def _validate_optional_ids(
+    actor_id: str | None, approval_id: str | None, permit_id: str | None, request_id: str | None
+) -> None:
+    try:
+        if actor_id is not None:
+            _ShortId.validate_python(actor_id)
+        for value in (approval_id, permit_id, request_id):
+            if value is not None:
+                _UuidText.validate_python(value)
+    except ValidationError:
+        raise canonical.CanonicalError("mj1_invalid_string") from None
+
+
+def build_event_document(
+    *,
+    seq: int,
+    event_id: str,
+    at: int,
+    boot_id: str,
+    event_type: AuditEventType,
+    actor_kind: ActorKind,
+    actor_id: str | None,
+    approval_id: str | None,
+    permit_id: str | None,
+    request_id: str | None,
+    payload: dict[str, object],
+) -> dict[str, object]:
+    """The exact MJ1 document an event hash covers; absent fields are omitted."""
+    document: dict[str, object] = {
+        "seq": seq,
+        "event_id": event_id,
+        "at": at,
+        "boot_id": boot_id,
+        "event_type": str(event_type),
+        "actor_kind": str(actor_kind),
+        "payload": payload,
+    }
+    if actor_id is not None:
+        document["actor_id"] = actor_id
+    if approval_id is not None:
+        document["approval_id"] = approval_id
+    if permit_id is not None:
+        document["permit_id"] = permit_id
+    if request_id is not None:
+        document["request_id"] = request_id
+    return document
+
+
+def append_event(
+    conn: sqlite3.Connection,
+    *,
+    at: int,
+    boot_id: str,
+    event_type: AuditEventType,
+    actor_kind: ActorKind,
+    payload: AuditPayload,
+    actor_id: str | None = None,
+    approval_id: str | None = None,
+    permit_id: str | None = None,
+    request_id: str | None = None,
+) -> int:
+    """Append one hash-chained event inside the caller's write transaction.
+
+    The caller must already hold ``BEGIN IMMEDIATE``: the read of the chain head
+    and the insert are linearized by the database write lock, and the contiguity
+    trigger rejects any gap. Any failure raises, so the caller's transaction —
+    including the state change this event belongs to — must roll back.
+    """
+    model = PAYLOAD_MODELS.get(event_type)
+    if model is None or type(payload) is not model or type(event_type) is not AuditEventType:
+        raise canonical.CanonicalError("mj1_unsupported_type")
+    if type(actor_kind) is not ActorKind or type(at) is not int or at < 0:
+        raise canonical.CanonicalError("mj1_unsupported_type")
+    try:
+        _UuidText.validate_python(boot_id)
+    except ValidationError:
+        raise canonical.CanonicalError("mj1_invalid_string") from None
+    _validate_optional_ids(actor_id, approval_id, permit_id, request_id)
+    # JSON mode renders closed enums as plain strings, which MJ1's exact-type
+    # validation requires; the frozen payload model defines the whole key set.
+    payload_document = payload.model_dump(mode="json")
+    payload_bytes = canonical.canonical_mj1(payload_document)
+
+    row = conn.execute(
+        "SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        meta = conn.execute("SELECT value FROM store_meta WHERE key = 'audit_genesis'").fetchone()
+        if meta is None:
+            raise canonical.CanonicalError("mj1_malformed")
+        seq, prev_hash = 1, str(meta[0])
+    else:
+        seq, prev_hash = int(row[0]) + 1, str(row[1])
+
+    event_id = str(uuid4())
+    document = build_event_document(
+        seq=seq,
+        event_id=event_id,
+        at=at,
+        boot_id=boot_id,
+        event_type=event_type,
+        actor_kind=actor_kind,
+        actor_id=actor_id,
+        approval_id=approval_id,
+        permit_id=permit_id,
+        request_id=request_id,
+        payload=payload_document,
+    )
+    event_hash = canonical.audit_event_digest(prev_hash, document)
+    conn.execute(
+        "INSERT INTO audit_events (seq, event_id, at, boot_id, event_type, actor_kind,"
+        " actor_id, approval_id, permit_id, request_id, payload_mj1, prev_hash, event_hash)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            seq,
+            event_id,
+            at,
+            boot_id,
+            str(event_type),
+            str(actor_kind),
+            actor_id,
+            approval_id,
+            permit_id,
+            request_id,
+            payload_bytes,
+            prev_hash,
+            event_hash,
+        ),
+    )
+    return seq
+
+
+def verify_chain(conn: sqlite3.Connection) -> ChainVerification:
+    """Verify the whole chain: genesis, contiguity, links, hashes and payloads.
+
+    Raises ``ChainVerificationError`` with the failing sequence and a closed
+    reason. The connection must be read-only in startup use so verification can
+    never modify the store it is checking (D-7, refinement 3).
+    """
+    meta = dict(
+        conn.execute("SELECT key, value FROM store_meta WHERE key IN ('store_id', 'audit_genesis')")
+    )
+    store_id = meta.get("store_id")
+    genesis = meta.get("audit_genesis")
+    if type(store_id) is not str or type(genesis) is not str:
+        raise ChainVerificationError(0, ChainFailure.GENESIS_MISMATCH)
+    if canonical.audit_genesis_digest(store_id) != genesis:
+        raise ChainVerificationError(0, ChainFailure.GENESIS_MISMATCH)
+
+    rows = conn.execute(
+        "SELECT seq, event_id, at, boot_id, event_type, actor_kind, actor_id, approval_id,"
+        " permit_id, request_id, payload_mj1, prev_hash, event_hash FROM audit_events"
+        " ORDER BY seq ASC"
+    )
+    expected_seq = 1
+    prev_hash = genesis
+    count = 0
+    head: str | None = None
+    for row in rows:
+        seq = int(row[0])
+        if seq != expected_seq:
+            raise ChainVerificationError(seq, ChainFailure.SEQUENCE_GAP)
+        if row[11] != prev_hash:
+            raise ChainVerificationError(seq, ChainFailure.PREV_HASH_MISMATCH)
+        try:
+            event_type = AuditEventType(row[4])
+        except ValueError:
+            raise ChainVerificationError(seq, ChainFailure.EVENT_TYPE_UNKNOWN) from None
+        model = PAYLOAD_MODELS.get(event_type)
+        if model is None:
+            raise ChainVerificationError(seq, ChainFailure.EVENT_TYPE_UNKNOWN)
+        try:
+            parsed = canonical.parse_mj1(row[10])
+            if type(parsed) is not dict:
+                raise canonical.CanonicalError("mj1_malformed")
+            # MJ1 stores plain strings for enum fields, so strict enum-instance
+            # validation cannot apply. Validate by value, then require the exact
+            # canonical round-trip: any type drift fails closed here.
+            validated = model.model_validate(parsed, strict=False)
+            dumped = validated.model_dump(mode="json")
+            if canonical.canonical_mj1(dumped, allow_null=True) != bytes(row[10]):
+                raise canonical.CanonicalError("mj1_malformed")
+        except (canonical.CanonicalError, ValidationError):
+            raise ChainVerificationError(seq, ChainFailure.PAYLOAD_INVALID) from None
+        try:
+            actor_kind = ActorKind(row[5])
+        except ValueError:
+            raise ChainVerificationError(seq, ChainFailure.PAYLOAD_INVALID) from None
+        document = build_event_document(
+            seq=seq,
+            event_id=row[1],
+            at=row[2],
+            boot_id=row[3],
+            event_type=event_type,
+            actor_kind=actor_kind,
+            actor_id=row[6],
+            approval_id=row[7],
+            permit_id=row[8],
+            request_id=row[9],
+            payload=parsed,
+        )
+        if canonical.audit_event_digest(prev_hash, document) != row[12]:
+            raise ChainVerificationError(seq, ChainFailure.EVENT_HASH_MISMATCH)
+        prev_hash = str(row[12])
+        head = str(row[12])
+        expected_seq += 1
+        count += 1
+    return ChainVerification(events=count, head_hash=head)

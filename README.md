@@ -69,7 +69,14 @@ resources, and a SHA-256 policy revision. Production still composes
 Milestone 3.1 remediates the independent Milestone 3 security audit. Cedar name
 matching is now case-insensitive through a `pathKey` attribute, the policy revision
 covers the Cedar engine version, and incompatible schemas fail at load. See
-[Milestone 3.1](docs/MILESTONE_3_1.md).
+[Milestone 3.1](docs/MILESTONE_3_1.md). Milestone 3.2 rejects action hierarchies,
+unlinked templates and malformed workspace literals ([Milestone 3.2](docs/MILESTONE_3_2.md)).
+
+Milestone 3.3 hardens the gateway before Milestone 4: policy revisions no longer
+depend on CRLF/LF checkouts, malformed or non-ASCII bearer tokens get HTTP 401
+instead of HTTP 500, the SDK session-ID accessor has a compatibility canary, and
+direct runtime dependencies are declared. Production is still deny-all. See
+[Milestone 3.3](docs/MILESTONE_3_3.md).
 
 Approvals/permits, durable audit, tool fingerprints, the operator control plane,
 and the TUI remain future work. See
@@ -132,8 +139,10 @@ is 1000 entries. See the architecture for exact path rules and handle lifetimes.
 
 ## Local MCP gateway and deterministic client
 
-Create a unique random bearer token (at least 32 non-repetitive characters) and
-place it in an explicit, operator-protected TOML file. Do not commit that file.
+Create a unique random bearer token and place it in an explicit, operator-protected TOML file. Do not commit that file.
+Tokens must be 32 to 512 URL-safe characters (`A-Z a-z 0-9 _ -`) with at least 16
+distinct characters; generate one with
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 Then run:
 
 ```bash
@@ -157,10 +166,11 @@ Do not edit application code or configuration to make the demo permissive.
 .miku-data/tooling/Scripts/uv.exe run --locked --group compatibility pytest tests -q
 ```
 
-The explicit `tests` argument includes compatibility probes. Plain pytest uses the
-unit, integration, and security directories. Tests use synthetic data and temporary
-directories. Actual Windows symlink tests require symlink privilege or Developer
-Mode; skipped cases are reported as untested coverage.
+The explicit `tests` argument remains the full-tree quality gate. Plain pytest uses
+the unit, integration, security, and compatibility directories, so it selects the
+same test files without unintended collection outside `tests/`. Tests use synthetic
+data and temporary directories. Actual Windows symlink tests require symlink
+privilege or Developer Mode; skipped cases are reported as untested coverage.
 
 `docs/MILESTONE_3.md` records current test results and security limitations. SQLite
 audit, permits, production Cedar enablement, the operator control plane, and the TUI

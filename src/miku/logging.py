@@ -16,15 +16,23 @@ class LogEvent(StrEnum):
     CONFIGURATION_REJECTED = "configuration_rejected"
     POLICY_DECISION = "policy_decision"
     UNSTRUCTURED_SUPPRESSED = "unstructured_suppressed"
+    STORE_INTEGRITY_FAILURE = "store_integrity_failure"
 
 
 class LogPayload(StrictModel):
-    """Only closed enums and opaque correlation IDs can enter diagnostic logs."""
+    """Only closed enums and opaque correlation IDs can enter diagnostic logs.
+
+    ``reason_code`` carries only closed machine codes (store failure codes for
+    ``store_integrity_failure``), never native messages, paths or payloads.
+    ``seq`` is the failing audit sequence number for chain-verification failures.
+    """
 
     event: LogEvent
     request_id: UUID | None = None
     decision: DecisionEffect | None = None
     reason: DecisionReason | None = None
+    reason_code: str | None = None
+    seq: int | None = None
 
 
 class SafeEventFilter(logging.Filter):
@@ -100,8 +108,17 @@ def log_event(
     request_id: UUID | None = None,
     decision: DecisionEffect | None = None,
     reason: DecisionReason | None = None,
+    reason_code: str | None = None,
+    seq: int | None = None,
     level: int = logging.INFO,
 ) -> None:
     """Emit a schema-validated event without accepting arbitrary diagnostic text."""
-    payload = LogPayload(event=event, request_id=request_id, decision=decision, reason=reason)
+    payload = LogPayload(
+        event=event,
+        request_id=request_id,
+        decision=decision,
+        reason=reason,
+        reason_code=reason_code,
+        seq=seq,
+    )
     logging.getLogger("miku").log(level, payload)

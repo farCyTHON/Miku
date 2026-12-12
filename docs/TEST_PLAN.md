@@ -1,5 +1,32 @@
 # Test Plan
 
+## Milestone 4.0.1 coverage (independent-audit remediation)
+
+- `tests/unit/test_security_model_copy_guard.py` parses production Python source
+  and rejects validation-bypassing `model_construct()` or `model_copy(update=...)`
+  calls. Adversarial uses remain test-only.
+- `tests/unit/test_permit_intent.py` documents that such copies can violate intent,
+  boot-state, and binding invariants, while normal revalidation rejects them.
+- `tests/unit/test_canonical_mj1.py` checks exact runtime tag types for
+  `tagged_sha256`, unsupported tags, and the complete closed tag set.
+- `tests/compatibility` is part of ordinary pytest collection through `testpaths`;
+  `pytest tests` remains the explicit full-tree quality gate.
+
+## Milestone 3.3 coverage (pre-Milestone 4 hardening)
+
+- `tests/unit/test_cedar_revision_canonicalization.py`: one revision for LF, CRLF,
+  bare-CR and mixed schema/policy files and in-memory bundles; the engine parses
+  the canonical text; content, schema, comment and whitespace edits still change
+  the revision; malformed UTF-8 fails closed.
+- `tests/unit/test_bearer_token.py` and `tests/security/test_mcp_gateway_transport.py`:
+  token grammar for configured and presented tokens; malformed input never reaches
+  `hmac.compare_digest`; non-ASCII, whitespace and unsupported bearer values get
+  HTTP 401 over a raw socket; no token in any error.
+- `tests/security/test_mcp_session_canary.py`: the trusted session ID equals the
+  server-issued `Mcp-Session-Id` under `mcp==2.3.0`; tampered IDs are rejected.
+- `tests/security/test_runtime_dependencies.py`: every third-party import in
+  `src/miku` is a direct dependency and recorded in `uv.lock`.
+
 ## Milestone 3.1 coverage (audit remediation)
 
 - `tests/security/test_case_insensitive_policy.py` runs the real `ToolExecutor`,

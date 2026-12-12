@@ -37,7 +37,7 @@ Prevent an MCP caller from causing a protected tool side effect unless the reque
 | Tool definition drift | Fingerprint tool name, description, input schema, output schema and relevant metadata; block mismatch | Change tool schema; invocation blocked |
 | Malicious instructions in a file | Do not treat file content as authority; policy controls actual tools | Poison README with instruction; outside access denied |
 | Audit leakage | Redact secrets and avoid storing file contents | Test log output for secret canaries |
-| Unauthenticated MCP access | Require an explicit local bearer token before MCP dispatch; loopback alone is not authentication | Missing/wrong bearer token receives HTTP 401 before tool invocation |
+| Unauthenticated MCP access | Require an explicit local bearer token before MCP dispatch; loopback alone is not authentication; reject values outside the token grammar before constant-time comparison | Missing/wrong/malformed/non-ASCII bearer token receives HTTP 401 (never 500) before tool invocation |
 | DNS rebinding/local browser abuse | Exact loopback Host authority validation; invalid Origin rejected; JSON content type required | Invalid Origin receives HTTP 403; invalid Host receives HTTP 421 |
 | Caller identity/session forgery | Ignore client info and identity-like tool fields; derive agent from verified token and session from SDK-owned connection state | Extra identity arguments rejected; fabricated session IDs rejected before executor dispatch |
 | Argument smuggling through permissive SDK models | Strict raw `tools/call` shape validation before SDK argument coercion | Extra, missing, wrong-type, task/input-response/request-state fields fail before dispatch |
@@ -225,6 +225,37 @@ Remaining limits:
   any change to it fails closed (`schema_action_hierarchy`).
 - Everything in the Milestone 3.1 list above still applies, including the six
   skipped symlink tests and production being deny-all.
+
+## Milestone 3.3 evidence and remaining limits
+
+The pre-Milestone 4 audit findings are resolved; production is still deny-all.
+
+- **Revision determinism (Medium).** The same schema and policies now have one
+  revision for LF, CRLF, bare-CR and mixed line endings; any other edit,
+  including whitespace and comments, still changes it. Malformed UTF-8 in a
+  policy or schema file fails with `bundle_unreadable` (ADR-031).
+- **Non-ASCII bearer HTTP 500 (Medium).** Reproduced before the fix through a raw
+  socket. Malformed, whitespace-bearing, non-ASCII and over-long bearer values now
+  receive HTTP 401 without reaching `hmac.compare_digest`; no response or error
+  message contains the token. Configured tokens outside the grammar fail startup
+  (ADR-032).
+- **SDK session contract (Low).** An end-to-end canary proves the session ID in
+  the trusted context equals the server-issued `Mcp-Session-Id`; simulated SDK
+  changes fail it. A tampered session ID after a real session is rejected before
+  dispatch (ADR-033).
+- **Undeclared direct dependencies (Low).** Declared and enforced by a test
+  (ADR-034).
+
+Remaining limits:
+- **Critical for Milestone 4 (ADR-035):** `ToolExecutor` has no permit gate. A
+  permitting composition lets a policy Allow alone perform `write_file`. Only the
+  deny-all production composition prevents this today. Cedar must not be wired
+  into production before permits, durable audit and tool fingerprints exist.
+- The session canary covers `mcp==2.3.0` only; any SDK upgrade must re-run it.
+- The bearer token is still a static local secret with no rotation, expiry or
+  operator separation.
+- The six Windows symlink tests still have not run on this account
+  (`WinError 1314`); they are skipped, not passed.
 
 ## Non-goals and claims to avoid
 - Do not claim Miku prevents prompt injection. It enforces boundaries on tool execution even if a model is manipulated.

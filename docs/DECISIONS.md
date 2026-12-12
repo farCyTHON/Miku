@@ -210,6 +210,12 @@ Record material decisions here using: date, status, context, decision, alternati
   - Drop PR #1's root-as-directory change and its tests, or rewrite those tests against `WorkspaceResource`.
   - Keep ADR numbers 017 to 019 for PR #1's records.
 - **Consequences:** Milestone 4 permits bind to this representation, so the reconciliation must happen before any permit format is persisted.
+- **Amendment (2026-12-12, Milestone 3.3): actual Git state.** The wording "neither merged nor cherry-picked" above described the plan, not the history that resulted. Verified facts:
+  - Local `main` contains merge commit `d691d37` ("Merge pull request #1 from Nahid8072/main"), with parents `73b87be` (Milestone 2) and `1bf4627` (Milestone 3.2).
+  - The merge tree is identical to its second parent `1bf4627`, so the merge added no reconciliation of its own. PR #1 is *represented in local merge history*, but the merged branch carries this repository's Milestone 3 to 3.2 line, not PR #1's original Milestone 2.1 change set.
+  - The canonical resource model is intact: `WorkspaceResource` for the root, `DirectoryResource` for subdirectories, `FileResource` for files. `DirectoryResource(".")` is rejected and is not the root representation.
+  - At `d691d37` none of PR #1's three unrelated Milestone 2.1 items was present: no bearer-token grammar or non-ASCII 401 (a non-ASCII bearer token produced HTTP 500), no SDK session canary, no direct dependency declarations.
+  - Milestone 3.3 ports those three items onto the canonical model, re-implemented rather than copied: ADR-032 (bearer grammar), ADR-033 (session canary), ADR-034 (direct dependencies). The merge commit alone is not evidence that any Milestone 2.1 item was integrated; their presence is established by the M3.3 code and tests.
 
 ## ADR-027 — Miku actions are independent; schema action hierarchies are rejected
 - **Date/status:** 2026-12-03; accepted for Milestone 3.2 (verification finding N-01, Low). Amends ADR-025.
@@ -241,3 +247,147 @@ Record material decisions here using: date, status, context, decision, alternati
 - **Context:** `engine._revision = "sha256:000…"` succeeded, after which `revision` and every decision reported the forged value. Only trusted in-process code can do this.
 - **Decision:** `CedarPolicyEngine` refuses ordinary reassignment and deletion of `_schema`, `_policies` and `_revision` once set (`AttributeError`). No `__slots__` or deeper immutability machinery is added, because Python cannot stop deliberate in-process code (`object.__setattr__`, `__dict__`) and pretending otherwise would be false assurance.
 - **Requirement for Milestone 4:** permit validation must not treat an engine attribute as the source of truth. A permit stores the revision approved by the operator in the permit store; at execution the executor compares it with the `policy_revision` of a fresh `evaluate()` decision, and the permit record itself carries its own integrity protection (store-level, not object-level). In-process code is inside the trust boundary (THREAT_MODEL).
+
+## ADR-031 — Cedar bundle text is line-ending canonical before parsing and hashing
+- **Date/status:** 2026-12-12; accepted for Milestone 3.3. Amends ADR-024.
+- **Context:** With `core.autocrlf=true`, the checked-in fixture and schema are LF in Git and CRLF in the Windows worktree. `CedarPolicyBundle.from_files` decoded bytes exactly (CRLF kept) while `default_schema_text()` read in text mode (newlines translated), so the same policy text had two revisions and `test_bundle_files_are_bounded_and_strict` failed. Milestone 4 permits bind to a revision, so it must not depend on checkout settings.
+- **Decision:** `canonical_bundle_text` replaces CRLF with LF and then any remaining bare CR with LF. Nothing else changes: spaces, tabs, comments, a byte-order mark and other Unicode separators stay exactly as written.
+  - Applied to every source: `from_files` (strict UTF-8 bytes, then canonicalization), the packaged schema (read as bytes, strict UTF-8, canonicalized), `CedarPolicyBundle` construction (string fields stored canonical), `CedarPolicyEngine` (parses, validates and hashes one canonical text) and `compute_policy_revision` (idempotent).
+  - The revision payload gains `"text": "miku-text-lf/1"` (`TEXT_CANONICALIZATION`), so the rule is versioned. The payload remains canonical JSON of binding version, cedarpy version, Cedar engine version, canonical schema, canonical policies and the canonicalization version.
+- **Semantics:** the engine enforces the canonical text, so the revision describes exactly what is enforced. A raw CR or LF inside a Cedar string literal is rewritten too; such a literal can never equal a Miku identifier, path key or context value, because none of those can contain CR or LF.
+- **Consequences:** revisions are stable across LF, CRLF, bare-CR and mixed checkouts; every other edit, including whitespace and comments, still changes the revision. Revisions computed before M3.3 differ (the payload changed); none had been persisted.
+
+## ADR-032 — Local bearer tokens use the URL-safe Base64 grammar
+- **Date/status:** 2026-12-12; accepted for Milestone 3.3 (Milestone 2.1 item, re-implemented).
+- **Context:** Any string of 32+ characters with 16 distinct characters was accepted as a configured token. An incoming non-ASCII bearer value reached `hmac.compare_digest`, which raises `TypeError` for non-ASCII `str`, and the request returned HTTP 500.
+- **Investigation:** Miku has no token generator. The documented and tested generation is `secrets.token_urlsafe(32)` (43 characters of `[A-Za-z0-9_-]`), and the README placeholder uses the same alphabet. The SDK passes everything after `"Bearer "` to the verifier unmodified.
+- **Decision:** `miku.config.is_bearer_token_syntax` accepts only `[A-Za-z0-9_-]` with length 32 to 512 (a subset of RFC 6750 `b64token`, ASCII only).
+  - Configured tokens must match it and keep the 16-distinct-character check. Errors name the rule, never the token.
+  - `LocalBearerTokenVerifier` refuses a malformed configured token at construction, and rejects any candidate outside the grammar (non-ASCII, whitespace, `=`, `+`, `/`, `.`, wrong length, non-string) *before* comparison, so the SDK answers HTTP 401.
+  - Well-formed candidates are compared with `hmac.compare_digest` over ASCII bytes. The grammar check reveals nothing about the secret.
+- **Consequences:** tokens from `token_urlsafe` keep working. Hand-written tokens with other characters must be regenerated. Standard Base64 padding is not accepted.
+
+## ADR-033 — One isolated SDK-private accessor, pinned by an end-to-end canary
+- **Date/status:** 2026-12-12; accepted for Milestone 3.3 (Milestone 2.1 item, re-implemented).
+- **Context:** MCP SDK 2.3.0's public `Context` does not expose the Streamable HTTP session ID. The gateway read `ctx.session._connection.session_id` inline. Fabricated session IDs were rejected, but nothing proved the attribute still is the server-issued session ID.
+- **Decision:**
+  - `miku.gateway.server.sdk_transport_session_id(ctx)` is the only place Miku reads SDK-private state. It returns `None` for any unexpected shape, which fails the call closed (`policy_error`).
+  - `tests/security/test_mcp_session_canary.py` drives the real SDK over raw HTTP: it initializes a session, reads the `Mcp-Session-Id` the server issued, calls a tool, and requires that the `RequestContext.session_id` seen by the policy equals it. A tampered session ID after a real session gets HTTP 404 before dispatch. It also asserts `mcp==2.3.0` in `pyproject.toml` and as the installed version.
+  - No runtime self-probe: the server starts no extra listener to test itself.
+- **Consequences:** an SDK upgrade that moves, renames or changes the meaning of the attribute fails the canary explicitly (verified by simulating a missing attribute and a wrong value). Upgrading `mcp` requires re-verifying the accessor and updating the pin together.
+
+## ADR-034 — Directly imported runtime packages are declared directly
+- **Date/status:** 2026-12-12; accepted for Milestone 3.3 (Milestone 2.1 item, re-implemented).
+- **Decision:** `anyio`, `starlette`, `uvicorn` and `httpx2` are imported by `src/miku` and are now direct dependencies, with lower bounds at the verified locked versions and upper bounds at the next major version (`uvicorn<1`). `mcp` and `cedarpy` stay exactly pinned. `mcp.types` ships in the `mcp` distribution, so nothing else is missing. `uv.lock` was regenerated with `uv lock`; no resolved version changed.
+- **Enforcement:** `tests/security/test_runtime_dependencies.py` maps every third-party import in `src/miku` to its distribution, fails if it is not a direct dependency, and checks that the lockfile metadata agrees.
+
+## ADR-035 — A policy Allow is not execution authority for writes (Milestone 4 requirement)
+- **Date/status:** 2026-12-12; recorded in Milestone 3.3, to be implemented in Milestone 4. Nothing is implemented here.
+- **Context:** `ToolExecutor` authorizes, reauthorizes before I/O and then executes. With a permitting test composition (fixture policy or `CedarPolicyEngine`), a policy Allow alone performs `write_file`. Production is safe only because it composes `DenyAllPolicyEngine`.
+- **Requirement:** before any composition other than deny-all ships, `write_file` must require both a fresh policy Allow *and* the atomic consumption of a valid one-time permit bound to the exact canonical request, identities, workspace, tool fingerprint and approved policy revision (`EXECUTION_PERMITS.md`). The approved revision comes from the permit store, not engine object state (ADR-030). Wiring Cedar into the existing executor without that gate is forbidden.
+
+## ADR-036 — Approved Milestone 4 decisions
+- **Date/status:** 2026-12-12; accepted. The user approved the defaults of `docs/MILESTONE_4_SPEC.md` with refinements. Section 0 of the specification holds the binding text.
+- **Decisions:** only `write_file` needs approval (D-1); redemption repeats the identical call (D-2); approval TTL 240 s and permit TTL 120 s, fixed constants (D-3); restart cancels pending approvals and revokes issued permits (D-4); operator credentials by manual secure paste, no credential file (D-5); pending content under DPAPI user scope if feasible, else an owner-only ACL with the limitation documented (D-6); unkeyed append-only hash chain, startup refused on verification failure (D-7); no two-person approval for the demo (D-8); audit kept indefinitely, pending content deleted at terminal states, `VACUUM INTO` backups by the operator (D-9); identity re-verification of `COMMITTED` attempts after an unclean shutdown, with an alert (D-10); separate loopback control listener (D-11).
+- **Refinements:** a store that fails chain or integrity verification is never written to; it is preserved, listeners stay offline and the incident goes only to diagnostics. A duplicate call while pending or redeeming creates no competing approval or attempt. A completed or consumed permit never authorizes another operation, and an identical repeat needs a new approval and permit (spec 7.6, I15, I16).
+- **Consequences:** `docs/EXECUTION_PERMITS.md` was rewritten around the separate approval and permit machines. Production remains `DenyAllPolicyEngine`.
+
+## ADR-037 — `miku-json/1` and one domain-separated hashing module
+- **Date/status:** 2026-12-12; accepted and implemented in M4.0 (`src/miku/domain/canonical.py`).
+- **Decision:** a strict RFC 8785 subset. `canonical_mj1` validates every value first (exact built-in types only, so no `bool` as an integer, no enums or other subclasses, no floats, integers `0..2^53-1`, keys `^[a-z][a-z0-9_]{0,63}$`, no lone surrogates, depth at most 32, `null` only with `allow_null=True`), then encodes with `json.dumps(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)`. Golden vectors written by hand from the rules pin that encoder byte for byte (controls, `"`/`\`/`/`, U+007F, U+2028/2029, non-BMP, composed vs. decomposed, BOM character). `parse_mj1` rejects a BOM, malformed UTF-8/JSON, duplicate keys, floats/exponents/NaN, and any input whose canonical re-serialization differs (whitespace, key order, `-0`, alternative escapes).
+- **Hashing:** `tagged_sha256(tag, data) = SHA-256(tag || 0x00 || data)` over a closed tag set, plus one named helper per use: content, intent, binding, tool fingerprint (the only `null`-permitting schema), tool set, workspace instance, audit event (`raw(prev_hash) || MJ1(event)`), audit genesis (store ID) and permit secret (`secret || raw(binding_digest)`, exactly 32-byte secret). Errors carry closed codes and never echo input or secrets.
+- **Consequences:** no other module may hash security-relevant documents itself. The operator-credential tag is added to the same closed set in M4.3.
+
+## ADR-038 — Permit domain model, state machines and duplicate admission
+- **Date/status:** 2026-12-12; accepted and implemented in M4.0 (`src/miku/domain/permits.py`). No storage or execution wiring.
+- **Intents:** frozen, strict, extra-forbid models `WriteFileIntent`, `ReadFileIntent` and `ListFilesIntent`, discriminated by `tool`. Every field is required; `action` must equal `tool`; resource kinds are fixed per tool (root listing: `workspace` with path `.`; subdirectory listing: `directory`; file tools: `file`); `path` must be the canonical validated spelling and `path_key` must be derived from it. `build_intent` takes only a validated `ToolRequest` (trusted gateway context) and `BootState`. It rejects gateway or workspace mismatch, non-canonical paths and oversized content, and digests the bytes from `encode_write_content` (strict UTF-8, which M4.4 must also use for the actual write). `BootState` refuses a tool-set fingerprint not derived from its tool fingerprints.
+- **Bindings:** `PermitBinding` (`miku-binding/1`) exists only for approval-required intents. It requires a lifetime of exactly 120 s, lowercase UUIDv4 identifiers, and four distinct IDs.
+- **States:** separate `ApprovalState`, `PermitState` and `AttemptPhase` tables (read-only mappings) matching spec 7.4. Checks require exact enum types, because StrEnum members of different machines compare equal (`"EXPIRED"`). `check_permit_revocation` allows `REDEEMING -> REVOKED` only while the attempt is `RESERVED` (otherwise `revoke_too_late`). `check_attempt_outcome` lets `RESERVED` end only as `FAILED`.
+- **Duplicates:** `admission_for(pending_approval, active_permit)` returns the existing approval, redeems an `ISSUED` permit, reports `operation_in_progress` for `REDEEMING`, or requires a new approval when nothing is active. Terminal permits are never active; pending-plus-active is an invariant violation.
+- **Deferred:** `FailureCode` gains the new public codes in M4.4 together with the code that raises them; M4.0 uses its own closed `PermitDomainFailure`.
+
+## ADR-039 — Production source must not bypass security-domain validators (M4.0.1)
+- **Date/status:** 2026-12-12; accepted and implemented in M4.0.1 after the independent M4.0 audit.
+- **Context:** Pydantic frozen models prevent assignment, but the supported `model_copy(update=...)` and `model_construct()` APIs can produce replacement instances without running model validators. The audit demonstrated inconsistent intent resource/path-key, `BootState` tool-set, and `PermitBinding` expiry instances. This requires in-process access and is not remotely exploitable, but future storage or service code must not introduce such copies accidentally.
+- **Decision:** production source under `src/` must not use `model_construct()` or `model_copy(update=...)`. A changed security-domain value must be built and validated as a replacement model instance. A zero-argument or `deep` copy that does not replace fields is not prohibited. Deliberate adversarial uses remain allowed in `tests/` because they document and probe Pydantic behavior. The rule is recorded as security invariant 11 in `AGENTS.md`; it does not weaken the existing strict/frozen model configuration.
+- **Enforcement:** `tests/unit/test_security_model_copy_guard.py` parses every production Python file with `ast` and fails on prohibited attribute calls. This is a regression guard for accidental production use, not a claim that reflection can stop deliberately malicious in-process code.
+- **Consequences:** no production helper or abstraction is introduced because current production source has no use case. Existing negative tests remain test-only. The audit's hardening of `tagged_sha256` is covered by requiring an exact runtime `str` type before closed-set membership so wrong or unhashable runtime types raise the sanitized `CanonicalError("digest_invalid")` rather than a native `TypeError`.
+- **Amendment (2026-12-12, M4.0.2): conservative syntactic reference enforcement.** The guard no longer inspects only direct call keywords. Every AST attribute reference to `model_construct` is prohibited. Every AST attribute reference to `model_copy` is prohibited except when that exact attribute is the function object of a direct safe-copy call in one of three forms: `obj.model_copy()`, `obj.model_copy(deep=True)`, or `obj.model_copy(deep=False)`.
+  - Aliases, `functools.partial`, dynamic `**kwargs`, and method references passed as values are prohibited because they carry the unvalidated update or construction capability away from the syntactically visible call site; a later indirect call cannot be distinguished safely by this lightweight guard.
+  - Safe direct copies remain permitted because they do not replace fields. Copying an already validated immutable object without `update` cannot introduce a new validator-inconsistent field value.
+  - The guard remains a conservative syntactic regression control, not a complete Python sandbox. Deliberate reflection, dynamically constructed attribute access, or other in-process evasion may bypass static inspection. Trusted in-process code remains inside Miku's trust boundary; the guard catches accidental production use and common indirect forms, not malicious code execution.
+
+
+## ADR-040: M4.1 durable store implementation clarifications
+
+Status: accepted (M4.1 implementation)
+
+Implementation discoveries that clarify, without changing, the approved M4 design:
+
+1. **Approval `decided_at` invariant.** The schema invariant is
+   `(state IN ('APPROVED','REJECTED')) = (decided_at IS NOT NULL)`: operator decisions
+   carry `decided_at`; `EXPIRED`/`CANCELLED` are system transitions and never do.
+2. **Refusal audits commit independently.** `permit_unavailable` and `revoke_too_late`
+   are not rolled back when the refused operation fails: no state transition was
+   attempted, so the refusal event is itself the committed, auditable outcome. The
+   atomicity rule (state transition and its audit commit or roll back together) is
+   unaffected: it governs actual transitions, not refusals.
+3. **Truncated-chain detection.** A truncated tail still verifies as a valid prefix;
+   detection comes from comparing the verified head hash with the last recorded head
+   (startup compares the chain head against state the chain itself must cover).
+   Startup verification therefore reports the head hash to the caller.
+4. **Migration hashing.** Script SHA-256 is computed over LF-normalized bytes so CRLF
+   checkouts cannot cause false schema-mismatch refusals; content changes still fail.
+5. **Enum payload verification.** MJ1 stores closed enums as plain strings, so chain
+   verification validates payloads by value and then requires exact canonical
+   round-trip bytes; any type drift fails closed as `payload_invalid`.
+6. **DPAPI pending-content protection** uses the Windows DPAPI user-scope helper in
+   `miku.storage.protection` with per-store entropy; wrong entropy fails closed. The
+   owner-only ACL is verified fail-closed at startup in addition (defense in depth).
+7. **Single-instance locking** uses a named mutex derived from the state directory
+   path; `open_store` on a held store fails `store_locked` deterministically.
+
+## ADR-041: Foreign-key embedding in MJ1 and the workspace-instance identity schema (M4.2)
+
+Status: accepted (M4.2 implementation)
+
+M4.2 implementation uncovered one genuine specification contradiction and one
+underspecified schema. Both are resolved here without weakening any approved invariant.
+
+1. **Contradiction: MJ1 key grammar vs. advertised/enforced contract content.**
+   Section 11 of `MILESTONE_4_SPEC.md` requires each tool-contract document to embed
+   the complete advertised MCP Tool serialization and the Pydantic argument-model
+   JSON schema. Those structures contain camelCase keys (`additionalProperties`,
+   `inputSchema`, `title`, `$defs`-style fragments) that the approved MJ1 key grammar
+   (`^[a-z][a-z0-9_]{0,63}$`, ADR-037) rejects, so the contract document literally
+   cannot be MJ1-serialized as written. Alternatives considered: (a) relaxing the MJ1
+   key grammar — rejected, it would weaken canonicalization for intents, bindings and
+   permits; (b) dropping or hashing the foreign subtrees opaquely — rejected, the spec
+   requires the content present in the document so any field mutation moves the
+   fingerprint. **Resolution:** foreign subtrees (the `advertised` dump and the
+   argument-model JSON schema) are embedded under a deterministic, injective key
+   encoding: each foreign key is prefixed `k`, lowercase letters and digits pass
+   through unchanged, `_` is doubled (`__`), and each uppercase ASCII letter becomes
+   `_` plus its lowercase form; keys containing any other character fail closed at
+   startup rather than being silently canonicalized. Values are recursively
+   constrained to MJ1-legal scalars, arrays and objects; any float,
+   non-finite number, or non-MJ1 scalar fails closed at startup. The encoding is
+   injective (proven by a round-trip property test over realistic foreign keys),
+   deterministic across restarts and machines, and reversible, so reviewers can
+   audit exactly which advertised field changed. MJ1 itself is unchanged; the embedding lives entirely inside
+   `integrity/fingerprints.py` and is applied only to the two foreign subtrees, never
+   to Miku-native documents. If a future MCP/Pydantic schema value cannot embed
+   (e.g. a float), startup fails closed rather than canonicalizing silently.
+2. **Workspace-instance identity document schema.** The spec binds workspace ID,
+   canonical root path and root-handle identity but does not fix the field layout.
+   The closed, versioned schema is:
+   `{"v": "miku-workspace-instance/1", "workspace_id": <id>, "root_path": <canonical>,
+   "root_identity": {"volume_serial": <int>, "index_high": <int>, "index_low": <int>}}`, fingerprinted with `H("miku-workspace-instance/1",
+   MJ1(doc))`. The canonical root path is the absolute, separator-normalized,
+   case-folded (Windows) long-path form produced by the existing workspace path
+   canonicalization; no timestamps, random values or directory-content data are
+   included. The digest therefore changes exactly when the trusted workspace ID, the
+   canonical path, or the underlying NTFS root-directory identity changes — which is
+   what makes recreated (new file index, same path) and moved (same file index, new
+   path) workspaces distinguishable as `identity_mismatch` vs `path_mismatch` before
+   the registry comparison.

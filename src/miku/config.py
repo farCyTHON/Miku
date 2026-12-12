@@ -1,5 +1,6 @@
 """Explicit TOML configuration with sanitized failures and no filesystem writes."""
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -9,6 +10,29 @@ from pydantic import Field, SecretStr, ValidationError, field_validator, model_v
 from miku.domain.models import Identifier, StrictModel
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+BEARER_TOKEN_MIN_LENGTH = 32
+BEARER_TOKEN_MAX_LENGTH = 512
+BEARER_TOKEN_MIN_DISTINCT = 16
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
+
+
+def is_bearer_token_syntax(value: object) -> bool:
+    """Return True only for a string in Miku's local bearer-token grammar.
+
+    Security-sensitive (M3.3). The grammar is the URL-safe Base64 alphabet
+    ``[A-Za-z0-9_-]`` with length ``BEARER_TOKEN_MIN_LENGTH`` to
+    ``BEARER_TOKEN_MAX_LENGTH``: exactly what ``secrets.token_urlsafe(n)``
+    produces (``token_urlsafe(32)`` yields 43 characters). It is a subset of the
+    RFC 6750 ``b64token`` syntax, so it is safe in an ``Authorization`` header,
+    and it is ASCII-only, so ``hmac.compare_digest`` can always compare two
+    accepted values. This checks syntax only; it says nothing about secrecy.
+    """
+    return (
+        isinstance(value, str)
+        and BEARER_TOKEN_MIN_LENGTH <= len(value) <= BEARER_TOKEN_MAX_LENGTH
+        and _BEARER_TOKEN.fullmatch(value) is not None
+    )
 
 
 class ConfigurationError(ValueError):
@@ -33,10 +57,20 @@ class Settings(StrictModel):
     @field_validator("mcp_bearer_token")
     @classmethod
     def validate_bearer_token(cls, value: SecretStr | None) -> SecretStr | None:
-        """Require an explicit high-entropy local bearer token when MCP is configured."""
+        """Require a well-formed, non-repetitive local bearer token when MCP is configured.
+
+        The token must satisfy ``is_bearer_token_syntax`` and contain at least
+        ``BEARER_TOKEN_MIN_DISTINCT`` distinct characters. These are format
+        checks, not proof of entropy; generate it with ``secrets.token_urlsafe(32)``.
+        The error message never includes the token.
+        """
         if value is not None:
             secret = value.get_secret_value()
-            if len(secret) < 32 or len(set(secret)) < 16:
+            if not is_bearer_token_syntax(secret):
+                raise ValueError(
+                    "MCP bearer tokens must be 32-512 URL-safe characters [A-Za-z0-9_-]"
+                )
+            if len(set(secret)) < BEARER_TOKEN_MIN_DISTINCT:
                 raise ValueError("MCP bearer tokens must be long and non-repetitive")
         return value
 
