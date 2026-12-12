@@ -25,6 +25,7 @@ from miku.domain.models import (
     ToolRequest,
 )
 from miku.gateway.server import create_mcp_server, create_starlette_app
+from miku.policy.interface import PolicyEngine
 from miku.workspace.models import ToolResult
 from miku.workspace.sandbox import RestrictedWorkspace
 
@@ -183,6 +184,7 @@ def gateway_case(
     permitting_policy: bool = False,
     seed_workspace: bool = False,
     max_request_bytes: int = 1_200_000,
+    policy_engine: PolicyEngine | None = None,
 ) -> Iterator[GatewayCase]:
     root = tmp_path / "workspace"
     root.mkdir()
@@ -193,8 +195,12 @@ def gateway_case(
     (outside / "canary.txt").write_bytes(b"OUTSIDE_SECRET_CANARY")
     workspace_id = "test-workspace"
     workspace = RestrictedWorkspace(root, workspace_id)
+    if permitting_policy and policy_engine is not None:
+        raise ValueError("choose one test policy")
     policy = FixturePolicy() if permitting_policy else None
-    executor = ToolExecutor(workspace, policy_engine=policy)
+    executor = ToolExecutor(
+        workspace, policy_engine=policy if policy_engine is None else policy_engine
+    )
     token = token_urlsafe(32)
     settings = Settings(
         port=unused_tcp_port(),

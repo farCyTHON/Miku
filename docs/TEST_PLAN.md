@@ -1,5 +1,54 @@
 # Test Plan
 
+## Milestone 3.1 coverage (audit remediation)
+
+- `tests/security/test_case_insensitive_policy.py` runs the real `ToolExecutor`,
+  `CedarPolicyEngine` and NTFS backend. It covers the following, and each denial
+  compares byte snapshots of the workspace and the outside directory:
+  - secret-name writes and reads in every spelling (`secret`, `SECRET`, mixed);
+  - unrelated names, which stay allowed and keep their spelling;
+  - case-insensitive directory forbids, against a directory stored as `Private`;
+  - parent, sibling and prefix isolation with case variants;
+  - backend refusal of a spelling that differs from the stored name;
+  - load-time rejection of the pre-3.1 `resource.path` policy style.
+- `tests/unit/test_path_key.py` checks the key function. On Windows it also checks
+  that key equality equals `CompareStringOrdinal` ignore-case equality on the
+  grammar, and that real NTFS name resolution never goes beyond key equality.
+- `tests/unit/test_cedar_hardening.py` covers:
+  - the policy normalization check;
+  - entity IDs, `path`/`pathKey` attributes and parent edges;
+  - revision changes for each of the five inputs;
+  - `engine_unverified` on any version or SBOM mismatch, with the constants pinned
+    to `pyproject.toml`, `uv.lock` and the native binary;
+  - 17 incompatible schemas rejected at load;
+  - a forbid that errors at runtime alongside an Allow.
+
+Mutation checks are listed in `MILESTONE_3_1.md`.
+
+## Milestone 3 coverage
+
+- `tests/unit/test_cedar_policy_engine.py` uses real Cedar to cover Allow,
+  explicit and implicit Deny, NoDecision (from a schema that requires extra
+  context), and Allow together with a runtime evaluation error (integer overflow
+  in a validated policy). It also covers malformed or missing principal, context
+  and resource; resources not derived from the request; unknown actions and
+  action/resource mismatches; invalid or incompatible schemas; invalid policies;
+  directory-scoped listing, root-only, and parent/sibling/child isolation;
+  cross-workspace denial; revision stability and change; bounded strict file
+  loading; and injected cedarpy exceptions and unexpected result shapes.
+- `tests/unit/test_resource_model.py` covers canonical `DirectoryResource` and
+  `FileResource` paths and the derivation of root versus subdirectory resources.
+- `tests/security/test_cedar_authorization.py` (Windows backend) runs Cedar
+  through the real `ToolExecutor` and the real MCP gateway. Each denial compares
+  a full byte snapshot of the workspace and the outside directory, and finds no
+  change. Traversal never reaches Cedar.
+- `tests/security/test_production_composition.py` checks that the app, the
+  executor default, and `server_cli.main()` compose `DenyAllPolicyEngine`, that
+  there is no policy setting, and that production imports never load `cedarpy`.
+
+The full verified command list is in `MILESTONE_3.md`. Run strict mypy for the
+Windows platform as well: `mypy --platform win32 src`.
+
 ## Milestone 2 coverage
 
 `tests/integration/test_mcp_gateway.py` starts a real uvicorn Streamable HTTP

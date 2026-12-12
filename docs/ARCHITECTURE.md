@@ -1,5 +1,42 @@
 # Architecture
 
+## Implementation status - Milestone 3.1 (audit remediation)
+
+The architecture and the resource model are unchanged. The model is now
+canonical (ADR-026): `WorkspaceResource` is the root, `DirectoryResource` is a
+subdirectory, and `FileResource` is a file. The changes are inside the Cedar
+adapter:
+
+- File and Directory entities carry the original `path` and a case-insensitive
+  `pathKey` from `miku.workspace.paths.path_key()`. Entity IDs use the key, and
+  the filesystem layer still uses only the original spelling (ADR-023).
+- Policies that would match paths case-sensitively are rejected at load
+  (`policy_not_case_normalized`).
+- The revision also hashes the cedarpy and Cedar core versions, and both are
+  verified against the installed wheel (ADR-024).
+- The schema-binding check validates every action's context and resource
+  attributes, and evaluates every resource shape at load (ADR-025).
+
+Production still composes `DenyAllPolicyEngine`. See `MILESTONE_3_1.md`.
+
+## Implementation status - Milestone 3
+
+`src/miku/policy/cedar.py` implements `CedarPolicyEngine`, a validated Cedar
+adapter behind the `PolicyEngine` protocol, using the packaged schema
+`miku/policy/miku.cedarschema`. `ToolExecutor` remains the single execution
+boundary. It derives the authorization resource with `domain.models.resource_for()`:
+`WorkspaceResource` for a root listing, `DirectoryResource` for a subdirectory
+listing, and `FileResource` for file tools. The adapter builds Cedar entities only
+from that resource and the revalidated trusted `RequestContext`. It rejects any
+resource it would not have derived itself, and denies on anything but an
+error-free Allow. The policy revision is a SHA-256 over the schema, the policies,
+and the binding version, fixed at construction (since 3.1 it also covers the
+engine versions).
+
+**Production is unchanged:** `miku.app` and `server_cli.py` still compose
+`DenyAllPolicyEngine`, and no configuration can select Cedar (ADR-022). Cedar is
+exercised only by tests and by explicit test compositions. See `MILESTONE_3.md`.
+
 ## Implementation status - Milestone 2
 
 The package contains the Milestone 1 filesystem execution boundary plus an
@@ -237,9 +274,10 @@ src/miku/
     tools.py             # MCP tool registration
   policy/
     interface.py         # PolicyEngine protocol
-    cedar_adapter.py     # isolated cedarpy adapter
-    schema.cedarschema   # Cedar entity/action schema
-    policies.cedar       # Cedar policy set
+    deny.py              # DenyAllPolicyEngine (production)
+    cedar.py             # isolated cedarpy adapter (implemented, test-composed only)
+    miku.cedarschema     # Cedar entity/action schema (implemented)
+    policies.cedar       # production policy set (future; tests use tests/fixtures/cedar)
   authorization/
     service.py           # orchestration of policy decisions
     permits.py           # approval and single-use permit lifecycle

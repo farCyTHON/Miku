@@ -3,7 +3,7 @@ from uuid import UUID
 import pytest
 
 from miku.app import create_policy_engine
-from miku.domain.models import FileResource, ToolRequest, WorkspaceResource
+from miku.domain.models import DirectoryResource, FileResource, ToolRequest, WorkspaceResource
 from miku.policy.interface import PolicyEngine
 
 
@@ -19,7 +19,7 @@ from miku.policy.interface import PolicyEngine
         },
     ],
 )
-@pytest.mark.parametrize("resource_kind", ["file", "workspace"])
+@pytest.mark.parametrize("resource_kind", ["file", "workspace", "directory"])
 def test_runtime_engine_denies_every_operation_without_io(
     request_context, call, resource_kind, monkeypatch
 ):
@@ -30,11 +30,11 @@ def test_runtime_engine_denies_every_operation_without_io(
             "call": call,
         }
     )
-    resource = (
-        FileResource(workspace_id="test-workspace", path="notes.txt")
-        if resource_kind == "file"
-        else WorkspaceResource(workspace_id="test-workspace")
-    )
+    resource = {
+        "file": FileResource(workspace_id="test-workspace", path="notes.txt"),
+        "workspace": WorkspaceResource(workspace_id="test-workspace"),
+        "directory": DirectoryResource(workspace_id="test-workspace", path="nested"),
+    }[resource_kind]
 
     def forbidden_io(*args, **kwargs):
         pytest.fail("The deny placeholder must not perform filesystem I/O")

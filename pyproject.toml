@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Engineering foundation for a local policy-enforcing MCP tool gateway"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.14.4,<3", "mcp==2.3.0"]
+dependencies = ["pydantic>=2.14.4,<3", "mcp==2.3.0", "cedarpy==4.12.2"]
 
 [project.scripts]
 miku = "miku.app:main"
@@ -22,7 +22,6 @@ dev = [
     "ruff>=0.17.6,<0.18",
 ]
 compatibility = [
-    "cedarpy==4.12.2",
     "textual==8.2.8",
 ]
 

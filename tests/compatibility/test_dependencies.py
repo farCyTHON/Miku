@@ -1,4 +1,4 @@
-"""Upstream dependency probes only; no Miku Cedar adapter, server, or TUI."""
+"""Upstream dependency probes. The Miku Cedar adapter is tested in tests/unit and tests/security."""
 
 import asyncio
 import inspect

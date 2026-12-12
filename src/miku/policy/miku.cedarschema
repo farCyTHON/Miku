@@ -1,0 +1,58 @@
+// Miku Cedar schema, entity/action binding version miku-cedar-binding/2.
+//
+// Entities are built only by Miku's adapter from server-validated state:
+//   Agent::"<agent_id>"                      the authenticated MCP principal
+//   Workspace::"<workspace_id>"              the pinned workspace (root listing)
+//   Directory::"<workspace_id>/<pathKey>"    a non-root directory (subdirectory listing)
+//   File::"<workspace_id>/<pathKey>"         a file (read_file / write_file)
+//
+// Paths (Milestone 3.1, ADR-023). `path` is the canonical path exactly as
+// requested and opened (case preserved, diagnostics only). `pathKey` is the
+// case-insensitive policy key: `path` with ASCII A-Z lowered, matching how
+// Windows compares the names Miku's path grammar admits. Entity IDs use the key.
+// Policies must match on `pathKey` and lowercase entity IDs; the adapter rejects
+// at load time any policy that reads `path` or uses a non-lowercase path literal.
+//
+// Hierarchy: every Directory and File is `in` its parent Directory, or the
+// Workspace when it sits at the root. `resource in Directory::"..."` therefore
+// covers that directory's descendants, never its parent or siblings.
+
+type MikuContext = {
+  gatewayId: String,
+  sessionId: String,
+  workspaceId: String,
+};
+
+entity Agent;
+
+entity Workspace;
+
+entity Directory in [Workspace, Directory] {
+  workspaceId: String,
+  path: String,
+  pathKey: String,
+};
+
+entity File in [Workspace, Directory] {
+  workspaceId: String,
+  path: String,
+  pathKey: String,
+};
+
+action list_files appliesTo {
+  principal: [Agent],
+  resource: [Workspace, Directory],
+  context: MikuContext,
+};
+
+action read_file appliesTo {
+  principal: [Agent],
+  resource: [File],
+  context: MikuContext,
+};
+
+action write_file appliesTo {
+  principal: [Agent],
+  resource: [File],
+  context: MikuContext,
+};

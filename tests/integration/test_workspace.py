@@ -1,7 +1,12 @@
 import pytest
 
 from miku.authorization.service import ToolExecutor
-from miku.domain.models import AuthorizationDecision, FileResource, WorkspaceResource
+from miku.domain.models import (
+    AuthorizationDecision,
+    DirectoryResource,
+    FileResource,
+    WorkspaceResource,
+)
 from miku.workspace.errors import WorkspaceError
 from miku.workspace.models import FileContent, FileListing, WorkspaceLimits, WriteReceipt
 from miku.workspace.sandbox import RestrictedWorkspace
@@ -20,7 +25,12 @@ def test_valid_operations_use_the_same_authorization_boundary(workspace_case):
     assert len(case.policy.calls) == 6
     assert isinstance(case.policy.calls[0][1], FileResource)
     assert case.policy.calls[0][1].path == "nested/new.txt"
-    assert isinstance(case.policy.calls[-1][1], WorkspaceResource)
+    # Milestone 3 prerequisite: subdirectory listings authorize the exact directory.
+    assert case.policy.calls[-1][1] == DirectoryResource(
+        workspace_id=case.context.workspace_id, path="nested"
+    )
+    case.run("list_files", ".")
+    assert case.policy.calls[-1][1] == WorkspaceResource(workspace_id=case.context.workspace_id)
 
 
 @pytest.mark.parametrize("content", ["short", "", "longer\n" * 20])

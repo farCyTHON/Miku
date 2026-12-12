@@ -4,7 +4,7 @@
 
 Miku is being built to sit between an MCP client and a small set of protected tools. The planned gateway evaluates requests against deterministic Cedar authorization policies, requires human approval where appropriate, binds approvals to exact actions, and executes only inside a dedicated workspace.
 
-**Current status: Milestone 2 local MCP gateway.** Three restricted filesystem operations are exposed through authenticated loopback MCP transport, but the shipped gateway still uses the deny-all policy. MCP connectivity is not permission to execute filesystem operations. No Cedar adapter, approval permits, TUI, or externally reachable listener is implemented.
+**Current status: Milestone 3 Cedar policy engine.** Three restricted filesystem operations are exposed through authenticated loopback MCP transport. A validated, fail-closed Cedar adapter (`CedarPolicyEngine`) exists, but the shipped gateway still uses the deny-all policy: Cedar is exercised only by tests and explicit test compositions. MCP connectivity is not permission to execute filesystem operations. No approval permits, durable audit, tool fingerprints, TUI, or externally reachable listener is implemented.
 
 > Miku is not an AI agent and does not try to detect every prompt injection. It limits the impact of unsafe or manipulated tool requests by enforcing permissions outside the model.
 
@@ -61,8 +61,19 @@ state. Production composition still injects no permitting policy: every valid
 filesystem request is denied. Successful MCP filesystem behavior is verified
 only in isolated tests using an explicit policy fixture through `ToolExecutor`.
 
-Cedar authorization, approvals/permits, durable audit, tool fingerprints, the
-operator control plane, and the TUI remain future work. See
+Milestone 3 adds `CedarPolicyEngine` (cedarpy 4.12.2), the packaged Cedar schema
+(`Agent`, `Workspace`, `Directory`, `File`), directory-aware `list_files`
+resources, and a SHA-256 policy revision. Production still composes
+`DenyAllPolicyEngine`.
+
+Milestone 3.1 remediates the independent Milestone 3 security audit. Cedar name
+matching is now case-insensitive through a `pathKey` attribute, the policy revision
+covers the Cedar engine version, and incompatible schemas fail at load. See
+[Milestone 3.1](docs/MILESTONE_3_1.md).
+
+Approvals/permits, durable audit, tool fingerprints, the operator control plane,
+and the TUI remain future work. See
+[Milestone 3.1 remediation](docs/MILESTONE_3_1.md), [Milestone 3 verification](docs/MILESTONE_3.md),
 [Milestone 2 verification](docs/MILESTONE_2.md),
 [Milestone 1 verification](docs/MILESTONE_1.md), [Milestone 0 verification](docs/MILESTONE_0.md),
 [decisions](docs/DECISIONS.md), and the [implementation plan](docs/IMPLEMENTATION_PLAN.md).
@@ -81,7 +92,7 @@ python -m venv .miku-data/tooling
 
 The interpreter path above is specific to the verified host. Select an installed supported interpreter on another host. On POSIX, virtual-environment executables live under `bin/` instead of `Scripts/`.
 
-`uv.lock` records exact versions and artifact hashes. The `dev` group contains pytest, Ruff, and mypy. Runtime dependencies are Pydantic and the official `mcp==2.3.0` SDK. The optional `compatibility` group contains Textual and cedarpy solely for upstream dependency probes; neither is imported by the Milestone 2 runtime.
+`uv.lock` records exact versions and artifact hashes. The `dev` group contains pytest, Ruff, and mypy. Runtime dependencies are Pydantic, the official `mcp==2.3.0` SDK, and `cedarpy==4.12.2` (a community, not official, Cedar binding imported only by `miku.policy.cedar`). The optional `compatibility` group contains Textual solely for upstream dependency probes.
 
 ## Foundation status command
 
@@ -142,6 +153,7 @@ Do not edit application code or configuration to make the demo permissive.
 .miku-data/tooling/Scripts/uv.exe run --locked --group compatibility ruff format --check .
 .miku-data/tooling/Scripts/uv.exe run --locked --group compatibility ruff check .
 .miku-data/tooling/Scripts/uv.exe run --locked --group compatibility mypy src
+.miku-data/tooling/Scripts/uv.exe run --locked --group compatibility mypy --platform win32 src
 .miku-data/tooling/Scripts/uv.exe run --locked --group compatibility pytest tests -q
 ```
 
@@ -150,8 +162,8 @@ unit, integration, and security directories. Tests use synthetic data and tempor
 directories. Actual Windows symlink tests require symlink privilege or Developer
 Mode; skipped cases are reported as untested coverage.
 
-`docs/MILESTONE_2.md` records current test results and security limitations. SQLite
-audit, permits, Cedar integration, the operator control plane, and the TUI
+`docs/MILESTONE_3.md` records current test results and security limitations. SQLite
+audit, permits, production Cedar enablement, the operator control plane, and the TUI
 are not implemented. The filesystem layer is not a hardened OS sandbox: hostile
 local mutations, staging-file hard-link races, and complete crash isolation are
 not covered. Replacement inherits parent metadata/permissions; use synthetic,

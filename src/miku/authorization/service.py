@@ -7,11 +7,10 @@ from pydantic import ValidationError
 
 from miku.domain.models import (
     AuthorizationDecision,
-    FileResource,
     Resource,
     ToolRequest,
-    WorkspaceResource,
     WriteFileCall,
+    resource_for,
 )
 from miku.policy.deny import DenyAllPolicyEngine
 from miku.policy.interface import PolicyEngine
@@ -87,11 +86,14 @@ class ToolExecutor:
                 raise WorkspaceError("invalid_content") from None
             if len(content) > self._workspace.limits.max_file_bytes:
                 raise WorkspaceError("limit_exceeded")
-        resource: Resource = (
-            WorkspaceResource(workspace_id=self._workspace.workspace_id)
-            if request.call.tool == "list_files"
-            else FileResource(workspace_id=self._workspace.workspace_id, path="/".join(parts))
-        )
+        # The resource comes only from the pinned workspace identity and the
+        # components accepted by validate_path; tool arguments cannot name one.
+        # Root listings use the workspace; subdirectory listings their directory.
+        resource: Resource
+        try:
+            resource = resource_for(request.call.tool, self._workspace.workspace_id, parts)
+        except (ValidationError, ValueError):
+            raise WorkspaceError("invalid_path") from None
         fail_if_expired()
         revision = self._authorize(request, resource)
         fail_if_expired()

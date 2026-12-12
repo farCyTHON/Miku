@@ -68,6 +68,20 @@ inherited Milestone 1 filesystem caveats. Cedar integration has not begun.
 
 **Exit gate:** policies, not hardcoded Python conditionals, decide authorization; tests cover positive, negative, and malformed policy cases.
 
+**Milestone 3 implementation (2026-12-03):** `CedarPolicyEngine` (cedarpy 4.12.2,
+community binding) validates the schema, the adapter binding, and the policies
+before it can be used. It builds entities only from trusted, validated state and
+denies on Deny, NoDecision, any diagnostic error, or any exception. Its SHA-256
+revision covers the schema, the policies, and the binding version. The missing
+directory-aware `list_files` prerequisite was implemented locally (ADR-020).
+Production still composes `DenyAllPolicyEngine` (ADR-022). See `MILESTONE_3.md`.
+
+**Milestone 3.1 audit remediation (2026-12-03):** Cedar name matching is
+case-insensitive through `pathKey`, and case-sensitive policies are rejected at
+load (M3-01). The revision includes the cedarpy and Cedar engine versions (M3-03).
+Incompatible schemas fail at load (M3-02). The resource model is canonical
+(M3-10, ADR-026). Production is still deny-all. See `MILESTONE_3_1.md`.
+
 ## Milestone 4 — Approval queue and permits
 - Add pending review state for writes.
 - Implement canonical request serialization and request hash.

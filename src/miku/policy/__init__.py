@@ -1,1 +1,1 @@
-"""Authorization contracts; Cedar integration is intentionally not implemented."""
+"""Authorization contracts. Production uses DenyAllPolicyEngine; Cedar is test-composed only."""
