@@ -164,6 +164,8 @@ DigestTag = Literal[
     "miku-intent/1",
     "miku-binding/1",
     "miku-permit-secret/1",
+    "miku-operator-credential/1",
+    "miku-operator-session/1",
     "miku-tool/1",
     "miku-tool-set/1",
     "miku-workspace-instance/1",

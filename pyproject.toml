@@ -25,6 +25,7 @@ dependencies = [
 miku = "miku.app:main"
 miku-server = "miku.server_cli:main"
 miku-demo-client = "miku.demo.client:main"
+miku-operator = "miku.operator_cli:main"
 
 [dependency-groups]
 dev = [
@@ -46,7 +47,7 @@ only-include = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit", "tests/integration", "tests/security", "tests/compatibility", "tests/storage", "tests/integrity"]
+testpaths = ["tests/unit", "tests/integration", "tests/security", "tests/compatibility", "tests/storage", "tests/integrity", "tests/control"]
 addopts = ["--strict-config", "--strict-markers", "--import-mode=importlib"]
 filterwarnings = ["error"]
 

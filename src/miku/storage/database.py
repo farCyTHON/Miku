@@ -16,21 +16,41 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from importlib.resources import files
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import NamedTuple, Self, TypeVar
 
 from miku.audit import chain as audit_chain
 from miku.domain.permits import APPROVAL_TRANSITIONS, ATTEMPT_TRANSITIONS, PERMIT_TRANSITIONS
 from miku.logging import LogEvent, log_event
 from miku.storage import _win32
-from miku.storage.errors import StoreError, StoreFailure
+from miku.storage.errors import StoreError, StoreErrorDetail, StoreFailure
 
 DATABASE_NAME = "miku.sqlite3"
 LOCK_NAME = "miku.lock"
 BUSY_TIMEOUT_MS = 2000
 
-# (version, resource name) in application order. Scripts are deterministic:
-# their SHA-256 is computed over LF-normalized bytes and recorded on apply.
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, "0001_initial.sql"),)
+
+class MigrationSpec(NamedTuple):
+    """One migration's closed execution metadata.
+
+    ``fk_disabled_rebuild`` is explicit, never inferred from SQL text: rebuild
+    migrations that drop and rename a parent table must run on a connection
+    whose foreign-key enforcement was disabled *before* the transaction began
+    (the pragma is a no-op inside one), with ``foreign_key_check`` verified
+    inside the transaction before commit. SQLite documents that DROP TABLE's
+    implicit delete is not deferred by ``defer_foreign_keys``.
+    """
+
+    version: int
+    name: str
+    fk_disabled_rebuild: bool = False
+
+
+# In application order. Scripts are deterministic: their SHA-256 is computed
+# over LF-normalized bytes and recorded on apply.
+MIGRATIONS: tuple[MigrationSpec, ...] = (
+    MigrationSpec(1, "0001_initial.sql"),
+    MigrationSpec(2, "0002_control_read_events.sql", fk_disabled_rebuild=True),
+)
 
 # Every trigger the migration must create. Startup verification requires their
 # exact presence so a tampered store that dropped a defense-in-depth trigger is
@@ -197,6 +217,19 @@ class StateStore:
         return _connect(self._db_path, read_only=read_only)
 
     @contextmanager
+    def read_tx(self) -> Iterator[sqlite3.Connection]:
+        """One read-only connection unit of work for control-plane queries.
+
+        Read-only connections never write, so no transaction state is needed;
+        the mode itself is the guard (spec 12.6: checks cannot modify the file).
+        """
+        conn = self.connect(read_only=True)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
         """One ``BEGIN IMMEDIATE … COMMIT`` unit of work; any error rolls back.
 
@@ -237,6 +270,10 @@ class StateStore:
             conn.close()
 
 
+class _MigrationBatchFailed(Exception):
+    """Internal control-flow sentinel: FK validation failed inside the batch."""
+
+
 def _apply_migration(conn: sqlite3.Connection, version: int, name: str, now_ms: int) -> None:
     """Apply one migration script inside the caller's transaction."""
     script = _migration_script(name).decode("utf-8", errors="strict")
@@ -255,8 +292,8 @@ def _initialize_fresh(conn: sqlite3.Connection, now_ms: int) -> None:
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for version, name in MIGRATIONS:
-            _apply_migration(conn, version, name, now_ms)
+        for migration in MIGRATIONS:
+            _apply_migration(conn, migration.version, migration.name, now_ms)
         for table, rows in expected_edges().items():
             conn.executemany(f"INSERT INTO {table} (from_state, to_state) VALUES (?, ?)", rows)
         store_id = str(uuid.uuid4())
@@ -299,16 +336,24 @@ def _verify_quick_and_migrations(conn: sqlite3.Connection) -> list[int]:
             "SELECT version, name, script_sha256 FROM schema_migrations ORDER BY version"
         ).fetchall()
     except sqlite3.Error:
-        raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH) from None
+        raise StoreError(
+            StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.MIGRATION_UNKNOWN_VERSION
+        ) from None
     if not applied or [row[0] for row in applied] != list(range(1, len(applied) + 1)):
-        raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH)
-    known = dict(MIGRATIONS)
+        raise StoreError(
+            StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.MIGRATION_UNKNOWN_VERSION
+        )
+    known = {migration.version: migration.name for migration in MIGRATIONS}
     for version, name, recorded_hash in applied:
         resource = known.get(version)
         if resource is None or resource.removesuffix(".sql") != name:
-            raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH)
+            raise StoreError(
+                StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.MIGRATION_UNKNOWN_VERSION
+            )
         if recorded_hash != _script_hash(resource):
-            raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH)
+            raise StoreError(
+                StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.MIGRATION_CHECKSUM_MISMATCH
+            )
     return [int(row[0]) for row in applied]
 
 
@@ -318,29 +363,43 @@ def _verify_schema_objects(conn: sqlite3.Connection) -> None:
         row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'trigger'")
     }
     if not REQUIRED_TRIGGERS.issubset(triggers):
-        raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH)
+        raise StoreError(
+            StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.SCHEMA_TRIGGER_MISSING
+        )
     for table, expected in expected_edges().items():
         rows = sorted(
             (str(r[0]), str(r[1]))
             for r in conn.execute(f"SELECT from_state, to_state FROM {table}")
         )
         if rows != expected:
-            raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH)
+            raise StoreError(
+                StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.SCHEMA_EDGE_MISMATCH
+            )
     try:
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     except sqlite3.Error:
         raise StoreError(StoreFailure.STORE_CORRUPT) from None
     if violations:
-        raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+        raise StoreError(
+            StoreFailure.STATE_INVARIANT_VIOLATED, StoreErrorDetail.SCHEMA_FK_VIOLATION
+        )
 
 
 def _report_integrity_failure(
-    code: StoreFailure, detail: audit_chain.ChainVerificationError | None
+    code: StoreFailure,
+    detail: audit_chain.ChainVerificationError | None,
+    store_detail: "StoreErrorDetail | None" = None,
 ) -> None:
-    """Diagnostics-only incident reporting (D-7): never audit, never free text."""
+    """Diagnostics-only incident reporting (D-7): never audit, never free text.
+
+    The composed reason code is a pair of closed enum values — never a native
+    message — so trusted diagnostics can distinguish integrity causes while
+    untrusted surfaces still see only the closed public code.
+    """
+    reason = str(code) if store_detail is None else f"{code}/{store_detail}"
     log_event(
         LogEvent.STORE_INTEGRITY_FAILURE,
-        reason_code=str(code),
+        reason_code=reason,
         seq=detail.seq if detail is not None else None,
         level=logging.ERROR,
     )
@@ -392,6 +451,7 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
         if not initialize:
             code: StoreFailure | None = None
             detail: audit_chain.ChainVerificationError | None = None
+            store_detail: StoreErrorDetail | None = None
             try:
                 ro = _connect(db_path, read_only=True)
                 try:
@@ -408,26 +468,48 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                 code, detail = StoreFailure.AUDIT_CHAIN_INVALID, error
             except StoreError as error:
                 code = error.code
+                store_detail = error.detail
             except sqlite3.Error:
                 # Unreadable or malformed database bytes fail closed as corruption;
                 # raw sqlite errors never escape the storage boundary.
                 code = StoreFailure.STORE_CORRUPT
             if code is not None:
-                _report_integrity_failure(code, detail)
-                raise StoreError(code)
-            missing = [item for item in MIGRATIONS if item[0] not in applied]
+                _report_integrity_failure(code, detail, store_detail)
+                raise StoreError(code, store_detail)
+            missing = [migration for migration in MIGRATIONS if migration.version not in applied]
             if missing:
                 conn = _connect(db_path, read_only=False)
+                migration_detail: StoreErrorDetail = StoreErrorDetail.MIGRATION_EXECUTION_FAILED
                 try:
+                    if any(migration.fk_disabled_rebuild for migration in missing):
+                        # PRAGMA foreign_keys is a no-op inside a transaction, so
+                        # enforcement is disabled here, in autocommit, BEFORE the
+                        # batch begins — the SQLite-prescribed rebuild procedure.
+                        # foreign_key_check inside the transaction remains the
+                        # integrity authority before commit, and enforcement is
+                        # restored on this connection immediately after it.
+                        conn.execute("PRAGMA foreign_keys=OFF")
                     conn.execute("BEGIN IMMEDIATE")
-                    for version, name in missing:
-                        _apply_migration(conn, version, name, now)
+                    for migration in missing:
+                        _apply_migration(conn, migration.version, migration.name, now)
+                        if migration.fk_disabled_rebuild:
+                            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                            if violations:
+                                migration_detail = StoreErrorDetail.MIGRATION_FK_VIOLATION
+                                raise _MigrationBatchFailed()
                     conn.execute("COMMIT")
                 except BaseException:
                     with suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
+                    with suppress(sqlite3.Error):
+                        conn.execute("PRAGMA foreign_keys=ON")
                     conn.close()
-                    raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH) from None
+                    _report_integrity_failure(
+                        StoreFailure.STORE_SCHEMA_MISMATCH, None, migration_detail
+                    )
+                    raise StoreError(StoreFailure.STORE_SCHEMA_MISMATCH, migration_detail) from None
+                with suppress(sqlite3.Error):
+                    conn.execute("PRAGMA foreign_keys=ON")
                 conn.close()
             # Post-migration schema-object verification is read-only again.
             try:

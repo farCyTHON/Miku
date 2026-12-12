@@ -391,3 +391,105 @@ underspecified schema. Both are resolved here without weakening any approved inv
    what makes recreated (new file index, same path) and moved (same file index, new
    path) workspaces distinguishable as `identity_mismatch` vs `path_mismatch` before
    the registry comparison.
+
+
+## ADR-042: M4.3 operator credentials, sessions and content protection
+
+**Decision.** Operator credentials use the ``op1_`` grammar (``op1_`` + 43 URL-safe
+characters from ``secrets.token_urlsafe(32)``, 256 bits) and are stored only as
+``H("miku-operator-credential/1", credential)``; session tokens are 256-bit random
+values stored only as ``H("miku-operator-session/1", token)``. Both tags are
+domain-separated additions to the closed digest-tag set. The credential is printed
+exactly once by ``miku-operator add``; no plaintext handoff file exists and
+provisioning holds the state-directory single-instance lock, so the gateway must
+be stopped. Provisioning writes no audit event because it happens outside any boot;
+disable is a local CLI operation for the same reason. Sessions bind to ``boot_id``;
+idle expiry is 15 minutes, absolute lifetime 8 hours, login failures are limited
+to 5 per rolling minute per listener. Pending content is DPAPI-protected
+(user-scope, ``CRYPTPROTECT_UI_FORBIDDEN``) with per-row entropy derived from the
+approval id, so a blob copied to another row cannot be unprotected; the approval
+TTL is 240 seconds per the approved decision table, overriding the spec's 300 s
+default while remaining inside the approved range and below the MCP idle timeout.
+Expired-session revocation commits in its own transaction before the
+authentication failure surfaces: expiry is legitimate state, not part of the
+denied operation.
+
+## ADR-043: Rejection echo interpretation
+
+**Decision.** The specification is internally inconsistent: the general echo-binding
+rule and the A3 transition description require both digests, while the endpoint
+table lists only ``intent_hash`` plus ``reason_code``. M4.3 implements the stricter
+reading: rejection requires both ``intent_hash`` and ``content_sha256`` echoes plus
+a closed ``reason_code`` from ``RejectReason`` (``content_unsafe``, ``path_unsafe``,
+``intent_suspicious``, ``no_longer_needed``, ``other``). A wrong echo returns 409
+without mutation exactly as approval does. Rationale: an operator who cannot echo
+both digests has not demonstrably reviewed the exact bytes under decision, and the
+cost of strictness is one extra field.
+
+## ADR-044: Control-plane audit additions
+
+**Decision.** The closed audit vocabulary gained exactly two event types through
+migration ``0002_control_read_events.sql`` (a verbatim rebuild of the
+append-only table on a foreign-key-disabled migration connection, validated by
+``foreign_key_check`` before commit — see ADR-045; no event is mutated,
+re-sequenced or dropped, so the hash chain is preserved): ``control_read`` — successful-read summaries carrying only a closed
+``ControlResource`` and a result count, because the spec requires every control
+endpoint to be audited and the original catalog had no typed read event — and
+``audit_verify_failed``, completing the verify pair. Echo-mismatch decision
+attempts are audited as ``operator_access_denied`` with capability
+``decide_approval``: the operator's decision was refused because the echoes did
+not prove review. Login-failure auditing commits even when the login itself is
+denied, consistent with spec 12.5.
+
+## ADR-045: Audit-remediation corrections (M4.3, pre-sign-off)
+
+**Context.** The independent M4.3 security audit returned FAIL with one High and
+three lower-severity findings. This ADR records the four corrections and their
+rationale; no scope was added.
+
+**F1 — pending-content lifecycle.** ``approve_approval`` deleted review content
+during A2, before inserting the permit, exploiting the deletion trigger's
+evaluation instant: at commit a live ``ISSUED`` permit existed whose content was
+gone — exactly the state spec 8.3 exists to prevent, since content must remain
+available for forensic comparison while a permit is live. The deletion is removed
+from A2 entirely. Content is now deleted only at permit-terminal transitions —
+``expire_permit``, ``revoke_permit``, the lazy/sweep expiry loops and the restart
+revocation sweep — after the permit state update inside the same transaction, so
+the ``pending_content_delete_guard`` trigger (unchanged, unweakened) observes the
+terminal state. A3/A4/A5 deletion behavior is unchanged: a pending approval never
+has a permit, so decision-time deletion there always satisfied the guard.
+
+**F2 — migration 0002 foreign-key safety.** ``PRAGMA defer_foreign_keys`` inside
+the transaction does not defer the implicit-delete enforcement of ``DROP TABLE``;
+the rebuild therefore failed on any store containing ``permit_transitions`` rows.
+The runner now carries explicit closed metadata — ``MigrationSpec(version, name,
+fk_disabled_rebuild)`` — and for rebuild migrations disables foreign-key
+enforcement on the migration connection *before* ``BEGIN IMMEDIATE`` (the pragma
+is a no-op inside a transaction), verifies ``PRAGMA foreign_key_check`` inside the
+transaction before commit, rolls back atomically on any failure, and restores
+enforcement afterwards. Migration 0002's SQL dropped the ineffective pragma and
+corrected its comment; immutability is not violated because the script has only
+ever been applied to ephemeral test databases — the milestone is uncommitted and
+no persistent store exists. ``StoreError`` gained a closed internal detail enum
+(``migration_checksum_mismatch``, ``migration_execution_failed``,
+``migration_fk_violation``, schema-object variants) for diagnostics only; clients
+still receive only the closed public codes.
+
+**F3 — admission-time lazy expiry.** Overdue rows still holding
+``PENDING_APPROVAL`` counted toward the pending caps, permanently wedging a full
+session. ``create_approval`` now expires every overdue pending approval inside the
+admission write transaction — audited ``approval_expired`` events and guard-
+compliant content deletion included — before computing counts. The sweep is
+global rather than session-scoped because the global cap would otherwise remain
+saturable by other sessions' stale rows; this is a strict superset of the
+required behavior, never weaker.
+
+**F4 — streaming body cap.** ``_json_body`` previously enforced 64 KiB only after
+``await request.body()`` had buffered the entire body. It now consumes the ASGI
+stream incrementally and aborts with closed 413 the moment accumulated bytes
+cross the cap; the content-length pre-check is retained. A chunked oversize
+request provably stops being consumed mid-stream (ASGI-instrumented test).
+
+**Consequences.** No endpoint, role, or event-vocabulary changes. All transitions
+remain single-transaction with audit. Production composition is untouched.
+

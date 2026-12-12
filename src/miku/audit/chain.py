@@ -68,6 +68,8 @@ class AuditEventType(StrEnum):
     OPERATOR_SESSION_EXPIRED = "operator_session_expired"
     OPERATOR_ACCESS_DENIED = "operator_access_denied"
     AUDIT_VERIFIED = "audit_verified"
+    CONTROL_READ = "control_read"
+    AUDIT_VERIFY_FAILED = "audit_verify_failed"
 
 
 class ActorKind(StrEnum):
@@ -171,6 +173,100 @@ class ToolFingerprintMismatchPayload(StrictModel):
     mismatched_tools: tuple[str, ...]
 
 
+class ChainFailure(StrEnum):
+    GENESIS_MISMATCH = "genesis_mismatch"
+    SEQUENCE_GAP = "sequence_gap"
+    PREV_HASH_MISMATCH = "prev_hash_mismatch"
+    EVENT_HASH_MISMATCH = "event_hash_mismatch"
+    PAYLOAD_INVALID = "payload_invalid"
+    EVENT_TYPE_UNKNOWN = "event_type_unknown"
+
+
+class QueueScope(StrEnum):
+    """Which pending-approval cap rejected an approval creation."""
+
+    PER_SESSION = "per_session"
+    GLOBAL = "global"
+
+
+class ApprovalQueueFullPayload(StrictModel):
+    """A1 refused because a pending cap was reached; nothing was created."""
+
+    scope: QueueScope
+
+
+class RejectReason(StrEnum):
+    """Closed operator rejection reasons for A3 (ADR-043)."""
+
+    CONTENT_UNSAFE = "content_unsafe"
+    PATH_UNSAFE = "path_unsafe"
+    INTENT_SUSPICIOUS = "intent_suspicious"
+    NO_LONGER_NEEDED = "no_longer_needed"
+    OTHER = "other"
+
+
+class ApprovalRejectedPayload(StrictModel):
+    """A3 terminal rejection; the reason is a closed code, never free text."""
+
+    reason: RejectReason
+
+
+class LoginFailureReason(StrEnum):
+    """Why an operator credential exchange failed."""
+
+    UNKNOWN_CREDENTIAL = "unknown_credential"
+    OPERATOR_DISABLED = "operator_disabled"
+    RATE_LIMITED = "rate_limited"
+
+
+class OperatorLoginFailedPayload(StrictModel):
+    """Login failure summary; the credential itself is never recorded."""
+
+    reason: LoginFailureReason
+
+
+class ControlCapability(StrEnum):
+    """The closed set of control-plane capabilities a role can be checked for."""
+
+    VIEW_METADATA = "view_metadata"
+    READ_CONTENT = "read_content"
+    DECIDE_APPROVAL = "decide_approval"
+    REVOKE_PERMIT = "revoke_permit"
+    READ_AUDIT = "read_audit"
+    VERIFY_AUDIT = "verify_audit"
+
+
+class OperatorAccessDeniedPayload(StrictModel):
+    """An authenticated operator lacked the capability an endpoint requires."""
+
+    capability: ControlCapability
+
+
+class ControlResource(StrEnum):
+    """The closed set of control-plane resources a successful read can touch."""
+
+    STATUS = "status"
+    APPROVALS = "approvals"
+    APPROVAL = "approval"
+    APPROVAL_CONTENT = "approval_content"
+    PERMITS = "permits"
+    AUDIT = "audit"
+
+
+class ControlReadPayload(StrictModel):
+    """Successful control-plane read summary (ADR-044); count only, no content."""
+
+    resource: ControlResource
+    result_count: int
+
+
+class AuditVerifyFailedPayload(StrictModel):
+    """On-demand chain verification failed; the failing point, never payloads."""
+
+    seq: int
+    reason: ChainFailure
+
+
 AuditPayload = (
     EmptyPayload
     | BootStartedPayload
@@ -186,6 +282,12 @@ AuditPayload = (
     | WorkspaceInstanceMismatchPayload
     | ToolFingerprintsVerifiedPayload
     | ToolFingerprintMismatchPayload
+    | ApprovalQueueFullPayload
+    | ApprovalRejectedPayload
+    | OperatorLoginFailedPayload
+    | OperatorAccessDeniedPayload
+    | ControlReadPayload
+    | AuditVerifyFailedPayload
 )
 
 # Only the event types on paths that exist in M4.1 have payload models. Appending
@@ -206,6 +308,19 @@ PAYLOAD_MODELS: dict[AuditEventType, type[AuditPayload]] = {
     AuditEventType.EXECUTION_FAILED: ExecutionFailedPayload,
     AuditEventType.EXECUTION_INDETERMINATE: ExecutionIndeterminatePayload,
     AuditEventType.AUDIT_VERIFIED: EmptyPayload,
+    # M4.3 approval decision and operator control-plane events.
+    AuditEventType.APPROVAL_REQUESTED: EmptyPayload,
+    AuditEventType.APPROVAL_QUEUE_FULL: ApprovalQueueFullPayload,
+    AuditEventType.APPROVAL_GRANTED: EmptyPayload,
+    AuditEventType.APPROVAL_REJECTED: ApprovalRejectedPayload,
+    AuditEventType.PERMIT_ISSUED: EmptyPayload,
+    AuditEventType.OPERATOR_LOGIN_SUCCEEDED: EmptyPayload,
+    AuditEventType.OPERATOR_LOGIN_FAILED: OperatorLoginFailedPayload,
+    AuditEventType.OPERATOR_LOGOUT: EmptyPayload,
+    AuditEventType.OPERATOR_SESSION_EXPIRED: EmptyPayload,
+    AuditEventType.OPERATOR_ACCESS_DENIED: OperatorAccessDeniedPayload,
+    AuditEventType.CONTROL_READ: ControlReadPayload,
+    AuditEventType.AUDIT_VERIFY_FAILED: AuditVerifyFailedPayload,
     # M4.2 startup-integrity events.
     AuditEventType.WORKSPACE_INSTANCE_REGISTERED: WorkspaceInstanceRegisteredPayload,
     AuditEventType.WORKSPACE_INSTANCE_MISMATCH: WorkspaceInstanceMismatchPayload,
@@ -222,15 +337,6 @@ _UuidText = TypeAdapter(
     ]
 )
 _ShortId = TypeAdapter(Annotated[str, StringConstraints(min_length=1, max_length=128)])
-
-
-class ChainFailure(StrEnum):
-    GENESIS_MISMATCH = "genesis_mismatch"
-    SEQUENCE_GAP = "sequence_gap"
-    PREV_HASH_MISMATCH = "prev_hash_mismatch"
-    EVENT_HASH_MISMATCH = "event_hash_mismatch"
-    PAYLOAD_INVALID = "payload_invalid"
-    EVENT_TYPE_UNKNOWN = "event_type_unknown"
 
 
 @dataclass(frozen=True)

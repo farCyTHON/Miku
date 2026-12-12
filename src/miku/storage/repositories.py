@@ -8,13 +8,15 @@ Raw sqlite errors never escape: public failures are closed ``StoreError`` codes.
 
 import sqlite3
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
 
 from miku.audit.chain import (
     ActorKind,
     ApprovalCancelledPayload,
+    ApprovalQueueFullPayload,
+    ApprovalRejectedPayload,
     AuditEventType,
     AuditPayload,
     BootStartedPayload,
@@ -26,6 +28,8 @@ from miku.audit.chain import (
     PermitReservedPayload,
     PermitRevokedPayload,
     PermitUnavailablePayload,
+    QueueScope,
+    RejectReason,
     ToolFingerprintMismatchPayload,
     ToolFingerprintsVerifiedPayload,
     WorkspaceInstanceMismatchPayload,
@@ -492,6 +496,14 @@ def expire_permit(store: StateStore, *, permit_id: str, boot_id: str) -> None:
                 payload=EmptyPayload(),
                 permit_id=permit_id,
             )
+            # The permit is now terminal, so spec 8.3 permits content deletion:
+            # the approval is necessarily APPROVED (terminal) whenever a permit
+            # exists, and no active permit references it after the update above.
+            conn.execute(
+                "DELETE FROM pending_contents WHERE approval_id ="
+                " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                (permit_id,),
+            )
             conn.execute(
                 "INSERT INTO permit_transitions"
                 " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
@@ -580,6 +592,12 @@ def revoke_permit(
                 actor_id=actor_id,
                 permit_id=permit_id,
             )
+            # Terminal revocation satisfies the spec 8.3 deletion guard.
+            conn.execute(
+                "DELETE FROM pending_contents WHERE approval_id ="
+                " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                (permit_id,),
+            )
             conn.execute(
                 "INSERT INTO permit_transitions"
                 " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
@@ -639,6 +657,11 @@ def _lazy_expire_pair_tx(
             actor_kind=ActorKind.SYSTEM,
             payload=EmptyPayload(),
             permit_id=permit_id,
+        )
+        conn.execute(
+            "DELETE FROM pending_contents WHERE approval_id ="
+            " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+            (permit_id,),
         )
         conn.execute(
             "INSERT INTO permit_transitions"
@@ -768,6 +791,11 @@ def sweep_expired(store: StateStore, *, boot_id: str) -> int:
                     actor_kind=ActorKind.SYSTEM,
                     payload=EmptyPayload(),
                     permit_id=permit_id,
+                )
+                conn.execute(
+                    "DELETE FROM pending_contents WHERE approval_id ="
+                    " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                    (permit_id,),
                 )
                 conn.execute(
                     "INSERT INTO permit_transitions"
@@ -1027,3 +1055,859 @@ def register_verified_boot(
     except BaseException as error:
         raise _store_error(error) from None
     return fresh
+
+
+# --- M4.3 operator provisioning and sessions -----------------------------------
+
+_OPERATOR_COLS = "operator_id, display_name, roles, credential_hash, created_at, disabled_at"
+
+
+@dataclass(frozen=True)
+class OperatorRow:
+    """Durable operator metadata; the credential hash never leaves the store layer."""
+
+    operator_id: str
+    display_name: str
+    roles: int
+    credential_hash: str
+    created_at: int
+    disabled_at: int | None
+
+
+def _operator_row(row: tuple[object, ...]) -> OperatorRow:
+    return OperatorRow(
+        operator_id=str(row[0]),
+        display_name=str(row[1]),
+        roles=int(cast(int, row[2])),
+        credential_hash=str(row[3]),
+        created_at=int(cast(int, row[4])),
+        disabled_at=int(cast(int, row[5])) if row[5] is not None else None,
+    )
+
+
+def add_operator(
+    store: StateStore, *, operator_id: str, display_name: str, roles: int, credential_hash: str
+) -> None:
+    """Provision one operator. CLI-only, while the gateway is stopped; no audit
+    event exists because provisioning happens outside any boot (ADR-042)."""
+    _uuid(operator_id)
+    if not 1 <= roles <= 15 or not display_name or len(display_name) > 128:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    try:
+        with store.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO operators"
+                " (operator_id, display_name, roles, credential_hash, created_at, disabled_at)"
+                " VALUES (?, ?, ?, ?, ?, NULL)",
+                (operator_id, display_name, roles, credential_hash, store.now_ms()),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def disable_operator(store: StateStore, *, operator_id: str) -> int:
+    """Disable one operator and revoke every live session in one transaction."""
+    operator_id = _uuid(operator_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE operators SET disabled_at = ?"
+                " WHERE operator_id = ? AND disabled_at IS NULL",
+                (now, operator_id),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.INVALID_INPUT)
+            revoked = conn.execute(
+                "UPDATE operator_sessions SET revoked_at = ?"
+                " WHERE operator_id = ? AND revoked_at IS NULL",
+                (now, operator_id),
+            ).rowcount
+        return int(revoked)
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def find_operator_by_credential(store: StateStore, *, credential_hash: str) -> OperatorRow | None:
+    """Read-only lookup for the login path; never compares plaintext."""
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                f"SELECT {_OPERATOR_COLS} FROM operators WHERE credential_hash = ?",
+                (credential_hash,),
+            ).fetchone()
+        return _operator_row(row) if row is not None else None
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def get_operator(store: StateStore, *, operator_id: str) -> OperatorRow | None:
+    operator_id = _uuid(operator_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                f"SELECT {_OPERATOR_COLS} FROM operators WHERE operator_id = ?", (operator_id,)
+            ).fetchone()
+        return _operator_row(row) if row is not None else None
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def insert_operator_session_tx(
+    conn: sqlite3.Connection,
+    *,
+    session_hash: str,
+    operator_id: str,
+    boot_id: str,
+    created_at: int,
+    expires_at: int,
+) -> None:
+    """Insert one operator session row inside the caller's login transaction."""
+    conn.execute(
+        "INSERT INTO operator_sessions"
+        " (session_hash, operator_id, boot_id, created_at, last_seen_at, expires_at, revoked_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        (session_hash, operator_id, boot_id, created_at, created_at, expires_at),
+    )
+
+
+@dataclass(frozen=True)
+class SessionAuthentication:
+    """A valid, boot-bound operator session after transactional touch."""
+
+    operator_id: str
+    roles: int
+
+
+def authenticate_operator_session(
+    store: StateStore, *, session_hash: str, boot_id: str, idle_ms: int
+) -> SessionAuthentication:
+    """Validate one session token hash and touch activity in one transaction.
+
+    Fails closed on unknown, revoked, disabled, wrong-boot, idle-expired or
+    absolute-expired sessions. Expiry is legitimate state: the revocation and
+    its audit commit in their own transaction before the failure surfaces,
+    never rolled back by the denial they cause.
+    """
+    boot_id = _uuid(boot_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT s.operator_id, s.created_at, s.last_seen_at, s.expires_at,"
+                " s.revoked_at, s.boot_id, o.roles, o.disabled_at"
+                " FROM operator_sessions s JOIN operators o USING (operator_id)"
+                " WHERE s.session_hash = ?",
+                (session_hash,),
+            ).fetchone()
+            if row is None or row[4] is not None or row[5] != boot_id or row[7] is not None:
+                raise StoreError(StoreFailure.INVALID_INPUT)
+            idle_deadline = int(cast(int, row[2])) + idle_ms
+            absolute_deadline = min(
+                int(cast(int, row[3])), int(cast(int, row[1])) + 8 * 60 * 60 * 1000
+            )
+            if now >= idle_deadline or now >= absolute_deadline:
+                conn.execute(
+                    "UPDATE operator_sessions SET revoked_at = ?"
+                    " WHERE session_hash = ? AND revoked_at IS NULL",
+                    (now, session_hash),
+                )
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=boot_id,
+                    event_type=AuditEventType.OPERATOR_SESSION_EXPIRED,
+                    actor_kind=ActorKind.OPERATOR,
+                    payload=EmptyPayload(),
+                    actor_id=str(row[0]),
+                )
+                pass  # expiry commits here; the denial surfaces after the block
+            else:
+                conn.execute(
+                    "UPDATE operator_sessions SET last_seen_at = ? WHERE session_hash = ?",
+                    (now, session_hash),
+                )
+                return SessionAuthentication(operator_id=str(row[0]), roles=int(cast(int, row[6])))
+    except BaseException as error:
+        raise _store_error(error) from None
+    # The expiry transaction committed; only now does the denial surface.
+    raise StoreError(StoreFailure.INVALID_INPUT)
+
+
+def revoke_operator_session(store: StateStore, *, session_hash: str, boot_id: str) -> str | None:
+    """Logout: revoke one session and audit it in the same transaction."""
+    boot_id = _uuid(boot_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT operator_id FROM operator_sessions"
+                " WHERE session_hash = ? AND revoked_at IS NULL",
+                (session_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE operator_sessions SET revoked_at = ? WHERE session_hash = ?",
+                (now, session_hash),
+            )
+            append_event(
+                conn,
+                at=now,
+                boot_id=boot_id,
+                event_type=AuditEventType.OPERATOR_LOGOUT,
+                actor_kind=ActorKind.OPERATOR,
+                payload=EmptyPayload(),
+                actor_id=str(row[0]),
+            )
+            return str(row[0])
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+# --- M4.3 approval creation (A1) and queries ------------------------------------
+
+PENDING_PER_SESSION_LIMIT: int = 8
+PENDING_GLOBAL_LIMIT: int = 64
+
+
+@dataclass(frozen=True)
+class ApprovalCreation:
+    """The outcome of one A1 admission transaction."""
+
+    approval_id: str
+    deduplicated: bool
+    queue_full: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalWriteFields:
+    """Trusted, already-validated A1 inputs. Identities are never client-supplied."""
+
+    approval_id: str
+    boot_id: str
+    origin_request_id: str
+    intent_hash: str
+    intent_mj1: bytes
+    gateway_id: str
+    agent_id: str
+    session_id: str
+    workspace_id: str
+    workspace_instance_id: str
+    resource_kind: str
+    resource_path: str
+    resource_path_key: str
+    policy_revision: str
+    tool_fingerprint: str
+    tool_set_fingerprint: str
+    content_sha256: str
+    content_bytes: int
+    created_at: int
+    expires_at: int
+
+
+def _expire_overdue_approvals_tx(conn: sqlite3.Connection, *, now: int, boot_id: str) -> int:
+    """Admission-time lazy expiry of every overdue pending approval, audited.
+
+    Runs inside the caller's write transaction so caps are always computed over
+    live rows only: an overdue row still holding PENDING_APPROVAL can never
+    block a fresh submission. Deletion order follows the spec 8.3 guard — the
+    approval is terminal first, and a pending approval can never have a permit.
+    """
+    expired = 0
+    for (approval_id,) in conn.execute(
+        "SELECT approval_id FROM approval_requests"
+        " WHERE state = 'PENDING_APPROVAL' AND expires_at <= ?",
+        (now,),
+    ).fetchall():
+        cursor = conn.execute(
+            "UPDATE approval_requests SET state = 'EXPIRED'"
+            " WHERE approval_id = ? AND state = 'PENDING_APPROVAL'",
+            (approval_id,),
+        )
+        if cursor.rowcount != 1:
+            raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+        conn.execute("DELETE FROM pending_contents WHERE approval_id = ?", (approval_id,))
+        append_event(
+            conn,
+            at=now,
+            boot_id=boot_id,
+            event_type=AuditEventType.APPROVAL_EXPIRED,
+            actor_kind=ActorKind.SYSTEM,
+            payload=EmptyPayload(),
+            approval_id=approval_id,
+        )
+        expired += 1
+    return expired
+
+
+def create_approval(
+    store: StateStore, *, fields: ApprovalWriteFields, protected_content: bytes
+) -> ApprovalCreation:
+    """A1: insert one pending approval and its protected content, atomically audited.
+
+    Caps are enforced inside the same BEGIN IMMEDIATE transaction — never as a
+    non-transactional count. A uniqueness race on the partial index resolves to
+    the deduplication outcome with its own audit event, not an exception.
+    """
+    approval_id = _uuid(fields.approval_id)
+    boot_id = _uuid(fields.boot_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            # Lazy expiry precedes cap accounting (F3): overdue rows are expired
+            # globally — the session scope alone would leave the global cap
+            # permanently saturated by stale rows of other sessions.
+            _expire_overdue_approvals_tx(conn, now=now, boot_id=boot_id)
+            per_session = int(
+                conn.execute(
+                    "SELECT count(*) FROM approval_requests"
+                    " WHERE session_id = ? AND state = 'PENDING_APPROVAL'",
+                    (fields.session_id,),
+                ).fetchone()[0]
+            )
+            global_count = int(
+                conn.execute(
+                    "SELECT count(*) FROM approval_requests WHERE state = 'PENDING_APPROVAL'"
+                ).fetchone()[0]
+            )
+            full: QueueScope | None = None
+            if per_session >= PENDING_PER_SESSION_LIMIT:
+                full = QueueScope.PER_SESSION
+            elif global_count >= PENDING_GLOBAL_LIMIT:
+                full = QueueScope.GLOBAL
+            if full is not None:
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=boot_id,
+                    event_type=AuditEventType.APPROVAL_QUEUE_FULL,
+                    actor_kind=ActorKind.EXECUTOR,
+                    payload=ApprovalQueueFullPayload(scope=full),
+                    request_id=fields.origin_request_id,
+                )
+                return ApprovalCreation(approval_id="", deduplicated=False, queue_full=str(full))
+            try:
+                conn.execute(
+                    "INSERT INTO approval_requests"
+                    " (approval_id, boot_id, origin_request_id, intent_hash, intent_mj1,"
+                    " gateway_id, agent_id, session_id, workspace_id, workspace_instance_id,"
+                    " tool, resource_kind, resource_path, resource_path_key, policy_revision,"
+                    " tool_fingerprint, tool_set_fingerprint, content_sha256, content_bytes,"
+                    " state, created_at, expires_at, decided_at, decided_by, reason_code)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?, 'write_file',?,?,?,?,?,?,?,?,"
+                    " 'PENDING_APPROVAL',?,?,NULL,NULL,NULL)",
+                    (
+                        approval_id,
+                        boot_id,
+                        fields.origin_request_id,
+                        fields.intent_hash,
+                        fields.intent_mj1,
+                        fields.gateway_id,
+                        fields.agent_id,
+                        fields.session_id,
+                        fields.workspace_id,
+                        fields.workspace_instance_id,
+                        fields.resource_kind,
+                        fields.resource_path,
+                        fields.resource_path_key,
+                        fields.policy_revision,
+                        fields.tool_fingerprint,
+                        fields.tool_set_fingerprint,
+                        fields.content_sha256,
+                        fields.content_bytes,
+                        fields.created_at,
+                        fields.expires_at,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                existing = conn.execute(
+                    "SELECT approval_id FROM approval_requests"
+                    " WHERE session_id = ? AND intent_hash = ? AND state = 'PENDING_APPROVAL'",
+                    (fields.session_id, fields.intent_hash),
+                ).fetchone()
+                if existing is None:
+                    raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED) from None
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=boot_id,
+                    event_type=AuditEventType.APPROVAL_REQUEST_DEDUPLICATED,
+                    actor_kind=ActorKind.EXECUTOR,
+                    payload=EmptyPayload(),
+                    approval_id=str(existing[0]),
+                    request_id=fields.origin_request_id,
+                )
+                return ApprovalCreation(approval_id=str(existing[0]), deduplicated=True)
+            conn.execute(
+                "INSERT INTO pending_contents (approval_id, content, content_sha256)"
+                " VALUES (?, ?, ?)",
+                (approval_id, protected_content, fields.content_sha256),
+            )
+            append_event(
+                conn,
+                at=now,
+                boot_id=boot_id,
+                event_type=AuditEventType.APPROVAL_REQUESTED,
+                actor_kind=ActorKind.EXECUTOR,
+                payload=EmptyPayload(),
+                approval_id=approval_id,
+                request_id=fields.origin_request_id,
+            )
+            return ApprovalCreation(approval_id=approval_id, deduplicated=False)
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+_APPROVAL_DETAIL_COLS = (
+    "approval_id",
+    "boot_id",
+    "origin_request_id",
+    "intent_hash",
+    "intent_mj1",
+    "gateway_id",
+    "agent_id",
+    "session_id",
+    "workspace_id",
+    "workspace_instance_id",
+    "tool",
+    "resource_kind",
+    "resource_path",
+    "resource_path_key",
+    "policy_revision",
+    "tool_fingerprint",
+    "tool_set_fingerprint",
+    "content_sha256",
+    "content_bytes",
+    "state",
+    "created_at",
+    "expires_at",
+    "decided_at",
+    "decided_by",
+    "reason_code",
+)
+
+_APPROVAL_LIST_COLS = (
+    "approval_id",
+    "intent_hash",
+    "session_id",
+    "resource_path",
+    "content_sha256",
+    "content_bytes",
+    "state",
+    "created_at",
+    "expires_at",
+    "decided_at",
+    "decided_by",
+    "reason_code",
+)
+
+
+def get_approval_row(store: StateStore, *, approval_id: str) -> dict[str, object] | None:
+    """Read one approval's full metadata (never content) for the control plane."""
+    approval_id = _uuid(approval_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                "SELECT "
+                + ", ".join(_APPROVAL_DETAIL_COLS)
+                + " FROM approval_requests WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(zip(_APPROVAL_DETAIL_COLS, row, strict=True))
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def list_approval_rows(
+    store: StateStore, *, state: str | None, after: str | None, limit: int
+) -> list[dict[str, object]]:
+    """List approval metadata, newest-first after an optional cursor; no content."""
+    if state is not None and state not in (
+        "PENDING_APPROVAL",
+        "APPROVED",
+        "REJECTED",
+        "EXPIRED",
+        "CANCELLED",
+    ):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    if not 1 <= limit <= 500:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    query = "SELECT " + ", ".join(_APPROVAL_LIST_COLS) + " FROM approval_requests"
+    clauses: list[str] = []
+    params: list[object] = []
+    if state is not None:
+        clauses.append("state = ?")
+        params.append(state)
+    if after is not None:
+        clauses.append(
+            "created_at < (SELECT created_at FROM approval_requests WHERE approval_id = ?)"
+        )
+        params.append(_uuid(after))
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY created_at DESC, approval_id DESC LIMIT ?"
+    params.append(limit)
+    try:
+        with store.read_tx() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(zip(_APPROVAL_LIST_COLS, row, strict=True)) for row in rows]
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def get_pending_content_row(store: StateStore, *, approval_id: str) -> tuple[bytes, str] | None:
+    """Return the stored protected blob and recorded digest for one approval."""
+    approval_id = _uuid(approval_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                "SELECT content, content_sha256 FROM pending_contents WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return bytes(row[0]), str(row[1])
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+# --- M4.3 approval decisions (A2/A3), permit queries and restart sweep -----------
+
+
+@dataclass(frozen=True)
+class PermitInsertFields:
+    """Trusted inputs for the single permit an A2 approval may create."""
+
+    permit_id: str
+    binding_digest: str
+    secret_hash: str
+    issued_at: int
+    expires_at: int
+
+
+def approve_approval(
+    store: StateStore,
+    *,
+    approval_id: str,
+    operator_id: str,
+    permit: PermitInsertFields,
+) -> None:
+    """A2 success path: one transaction decides the approval and issues the permit.
+
+    The conditional UPDATE is the race authority: anything other than exactly
+    one row transitioning out of PENDING_APPROVAL is an illegal transition and
+    rolls back, so two simultaneous decisions can never produce two permits.
+    Echo verification, expiry and staleness are the service layer's job; this
+    transaction additionally re-checks expiry against the database clock.
+    """
+    approval_id = _uuid(approval_id)
+    operator_id = _uuid(operator_id)
+    permit_id = _uuid(permit.permit_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE approval_requests SET state = 'APPROVED', decided_at = ?, decided_by = ?"
+                " WHERE approval_id = ? AND state = 'PENDING_APPROVAL' AND expires_at > ?",
+                (now, operator_id, approval_id, now),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            row = conn.execute(
+                "SELECT boot_id, intent_hash, gateway_id, agent_id, session_id, workspace_id,"
+                " workspace_instance_id, tool, tool_fingerprint, tool_set_fingerprint,"
+                " policy_revision FROM approval_requests WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+            # Spec 8.3: review content is deliberately retained while the permit
+            # is live. It is deleted only when the permit reaches a terminal
+            # state (expiry, revocation), never here.
+            conn.execute(
+                "INSERT INTO permits"
+                " (permit_id, approval_id, boot_id, intent_hash, binding_digest, secret_hash,"
+                " gateway_id, agent_id, session_id, workspace_id, workspace_instance_id, tool,"
+                " tool_fingerprint, tool_set_fingerprint, policy_revision, issued_at, expires_at,"
+                " state, state_changed_at, terminal_reason)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'ISSUED', ?, NULL)",
+                (
+                    permit_id,
+                    approval_id,
+                    row[0],
+                    row[1],
+                    permit.binding_digest,
+                    permit.secret_hash,
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    row[10],
+                    permit.issued_at,
+                    permit.expires_at,
+                    now,
+                ),
+            )
+            append_event(
+                conn,
+                at=now,
+                boot_id=str(row[0]),
+                event_type=AuditEventType.APPROVAL_GRANTED,
+                actor_kind=ActorKind.OPERATOR,
+                payload=EmptyPayload(),
+                actor_id=operator_id,
+                approval_id=approval_id,
+            )
+            audit_seq = append_event(
+                conn,
+                at=now,
+                boot_id=str(row[0]),
+                event_type=AuditEventType.PERMIT_ISSUED,
+                actor_kind=ActorKind.OPERATOR,
+                payload=EmptyPayload(),
+                actor_id=operator_id,
+                approval_id=approval_id,
+                permit_id=permit_id,
+            )
+            conn.execute(
+                "INSERT INTO permit_transitions"
+                " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
+                " VALUES (?, NULL, 'ISSUED', ?, 'operator', ?, NULL, ?)",
+                (permit_id, now, operator_id, audit_seq),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def reject_approval(
+    store: StateStore,
+    *,
+    approval_id: str,
+    operator_id: str,
+    reason: RejectReason,
+) -> None:
+    """A3: terminal rejection with a closed reason, content deletion and audit,
+    atomically. Only a live pending approval can transition; anything else is an
+    illegal transition and the whole transaction rolls back."""
+    approval_id = _uuid(approval_id)
+    operator_id = _uuid(operator_id)
+    if type(reason) is not RejectReason:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE approval_requests"
+                " SET state = 'REJECTED', decided_at = ?, decided_by = ?, reason_code = ?"
+                " WHERE approval_id = ? AND state = 'PENDING_APPROVAL' AND expires_at > ?",
+                (now, operator_id, str(reason), approval_id, now),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            boot = conn.execute(
+                "SELECT boot_id FROM approval_requests WHERE approval_id = ?", (approval_id,)
+            ).fetchone()
+            if boot is None:
+                raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+            conn.execute("DELETE FROM pending_contents WHERE approval_id = ?", (approval_id,))
+            append_event(
+                conn,
+                at=now,
+                boot_id=str(boot[0]),
+                event_type=AuditEventType.APPROVAL_REJECTED,
+                actor_kind=ActorKind.OPERATOR,
+                payload=ApprovalRejectedPayload(reason=reason),
+                actor_id=operator_id,
+                approval_id=approval_id,
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def cancel_prior_boot_rows(store: StateStore, *, boot_id: str) -> tuple[int, int]:
+    """A5 restart sweep: cancel prior-boot pending approvals, revoke their permits.
+
+    Every prior PENDING_APPROVAL becomes CANCELLED/boot_changed and every prior
+    ISSUED permit becomes REVOKED/boot_changed, each with its own audited
+    transition inside one transaction. The current boot is never touched.
+    Returns (cancelled_approvals, revoked_permits).
+    """
+    boot_id = _uuid(boot_id)
+    now = store.now_ms()
+    cancelled = 0
+    revoked = 0
+    try:
+        with store.write_tx() as conn:
+            for row in conn.execute(
+                "SELECT approval_id, boot_id FROM approval_requests"
+                " WHERE state = 'PENDING_APPROVAL' AND boot_id != ?",
+                (boot_id,),
+            ).fetchall():
+                cursor = conn.execute(
+                    "UPDATE approval_requests SET state = 'CANCELLED', reason_code = ?"
+                    " WHERE approval_id = ? AND state = 'PENDING_APPROVAL'",
+                    (str(CancelReason.BOOT_CHANGED), row[0]),
+                )
+                if cursor.rowcount != 1:
+                    raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+                conn.execute("DELETE FROM pending_contents WHERE approval_id = ?", (row[0],))
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=str(row[1]),
+                    event_type=AuditEventType.APPROVAL_CANCELLED,
+                    actor_kind=ActorKind.SYSTEM,
+                    payload=ApprovalCancelledPayload(reason=CancelReason.BOOT_CHANGED),
+                    approval_id=str(row[0]),
+                )
+                cancelled += 1
+            for row in conn.execute(
+                "SELECT permit_id, boot_id FROM permits WHERE state = 'ISSUED' AND boot_id != ?",
+                (boot_id,),
+            ).fetchall():
+                cursor = conn.execute(
+                    "UPDATE permits SET state = 'REVOKED', state_changed_at = ?,"
+                    " terminal_reason = ? WHERE permit_id = ? AND state = 'ISSUED'",
+                    (now, str(RevokeReason.BOOT_CHANGED), row[0]),
+                )
+                if cursor.rowcount != 1:
+                    raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+                audit_seq = append_event(
+                    conn,
+                    at=now,
+                    boot_id=str(row[1]),
+                    event_type=AuditEventType.PERMIT_REVOKED,
+                    actor_kind=ActorKind.SYSTEM,
+                    payload=PermitRevokedPayload(reason=RevokeReason.BOOT_CHANGED),
+                    permit_id=str(row[0]),
+                )
+                conn.execute(
+                    "DELETE FROM pending_contents WHERE approval_id ="
+                    " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                    (row[0],),
+                )
+                conn.execute(
+                    "INSERT INTO permit_transitions"
+                    " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason,"
+                    " audit_seq) VALUES (?, 'ISSUED', 'REVOKED', ?, 'system', NULL, ?, ?)",
+                    (row[0], now, str(RevokeReason.BOOT_CHANGED), audit_seq),
+                )
+                revoked += 1
+        return cancelled, revoked
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+_PERMIT_COLS = (
+    "permit_id",
+    "approval_id",
+    "boot_id",
+    "intent_hash",
+    "binding_digest",
+    "gateway_id",
+    "agent_id",
+    "session_id",
+    "workspace_id",
+    "workspace_instance_id",
+    "tool",
+    "tool_fingerprint",
+    "tool_set_fingerprint",
+    "policy_revision",
+    "issued_at",
+    "expires_at",
+    "state",
+    "state_changed_at",
+    "terminal_reason",
+)
+
+
+def get_permit_row(store: StateStore, *, permit_id: str) -> dict[str, object] | None:
+    """Permit metadata for the control plane. ``secret_hash`` is never selected."""
+    permit_id = _uuid(permit_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                "SELECT " + ", ".join(_PERMIT_COLS) + " FROM permits WHERE permit_id = ?",
+                (permit_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(zip(_PERMIT_COLS, row, strict=True))
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def list_permit_rows(
+    store: StateStore, *, state: str | None, limit: int
+) -> list[dict[str, object]]:
+    """List permit metadata; never selects ``secret_hash``."""
+    if state is not None and state not in (
+        "ISSUED",
+        "REDEEMING",
+        "COMMITTED",
+        "FAILED",
+        "INDETERMINATE",
+        "EXPIRED",
+        "REVOKED",
+    ):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    if not 1 <= limit <= 500:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    query = "SELECT " + ", ".join(_PERMIT_COLS) + " FROM permits"
+    params: list[object] = []
+    if state is not None:
+        query += " WHERE state = ?"
+        params.append(state)
+    query += " ORDER BY issued_at DESC, permit_id DESC LIMIT ?"
+    params.append(limit)
+    try:
+        with store.read_tx() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(zip(_PERMIT_COLS, row, strict=True)) for row in rows]
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def list_audit_rows(store: StateStore, *, after_seq: int, limit: int) -> list[dict[str, object]]:
+    """Audit events after a sequence cursor; payloads are already redacted MJ1."""
+    if after_seq < 0 or not 1 <= limit <= 500:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    cols = (
+        "seq",
+        "event_id",
+        "at",
+        "boot_id",
+        "event_type",
+        "actor_kind",
+        "actor_id",
+        "approval_id",
+        "permit_id",
+        "request_id",
+        "payload_mj1",
+        "prev_hash",
+        "event_hash",
+    )
+    try:
+        with store.read_tx() as conn:
+            rows = conn.execute(
+                "SELECT " + ", ".join(cols) + " FROM audit_events WHERE seq > ?"
+                " ORDER BY seq LIMIT ?",
+                (after_seq, limit),
+            ).fetchall()
+        result: list[dict[str, object]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=True))
+            item["payload_mj1"] = bytes(row[10]).decode("utf-8", errors="strict")
+            result.append(item)
+        return result
+    except (UnicodeDecodeError, sqlite3.Error) as error:
+        raise _store_error(error) from None
+    except BaseException as error:
+        raise _store_error(error) from None
