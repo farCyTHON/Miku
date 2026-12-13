@@ -13,17 +13,31 @@ from pathlib import Path
 
 import pytest
 
-# Reviewed baseline for M4.2. sandbox.py includes the intentional M4.2 change
+# Reviewed baseline for M4.4: service.py, sandbox.py and server.py carry the
+# reviewed permit-gate/commit-gate implementation. The M4.4 independent audit
+# added permits.py (permit gate, secret registry, redemption) and
+# repositories.py (every durable transition and transaction primitive).
+# Previously for M4.2: sandbox.py
+# included the intentional M4.2 change
 # (the read-only root_identity property); that addition does not alter any
 # filesystem enforcement behavior, so implementation.version stays 1.
 # Recompute with LF normalization when a reviewed change lands:
 #   hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 EXPECTED_HASHES: dict[str, str] = {
+    "src/miku/audit/chain.py": (
+        "sha256:e7f39fb435f2479a4d52de255d0569b3e4c9f1f3fabf6107fef129ff5dfb707a"
+    ),
     "src/miku/authorization/service.py": (
-        "sha256:7605edf30855c4c3c69a99f3ede430c53a24e1b92c98bc9c4ff54ff15aa3de36"
+        "sha256:f2f9311dde83ceef4bdb5fd002496f864621be6aa3d92d85038ab93592735fec"
+    ),
+    "src/miku/authorization/permits.py": (
+        "sha256:054dbf3701730fc2fb743dda3d0354f3186e31ff0aff0efefe4f636e611e8f1a"
+    ),
+    "src/miku/storage/repositories.py": (
+        "sha256:7243005c153fb2feee513992a7507d7688c7720fd893552c53736bad1dd9d1bd"
     ),
     "src/miku/workspace/sandbox.py": (
-        "sha256:5a59478e0e9829ae1acbcab9823ed0fa27e1ff929475f4d2d5d347c593ad547f"
+        "sha256:841bcb4d6ac48381ebaaa4c008cdd261ee114020126f937eb179d4b7bcfbad9d"
     ),
     "src/miku/workspace/_windows.py": (
         "sha256:93f3a18566d9ad9acc8291d312fa8019681834f9a0e1354ecf876a893b5c8e69"
@@ -32,7 +46,7 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:6a791baa3e8fb453d5d78cb8a756173327f2deb27d757282dbb82596113e09fb"
     ),
     "src/miku/gateway/server.py": (
-        "sha256:94f2a5fe710429af00b499590821ee23e4ad9c4c7337a6201e2ce6c4c5c28c35"
+        "sha256:7e827b25b1e1f408e68dce1de03d27f24b1299236a6ff944401bda52543f3f3a"
     ),
 }
 

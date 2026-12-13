@@ -348,10 +348,22 @@ def test_reserve_expired_permit_refused(env):
     store, boot, clock = env
     _, pid, _, ih = seed_active_permit(store, boot, now=clock.now)
     clock.advance(120_101)  # issued at now+100; expiry at now+120100 (inclusive)
+    before = len(audit_types(store))
     with pytest.raises(StoreError) as err:
         reserve(store, boot, pid, permit_secret(store, pid), ih, clock)
     assert err.value.code is StoreFailure.PERMIT_UNAVAILABLE
-    assert row(store, "SELECT state FROM permits WHERE permit_id = ?", (pid,))[0] == "ISSUED"
+    # M4.4 remediation: the refused reservation performs the real P2 in the same
+    # transaction as its refusal record, never leaving a due permit ISSUED.
+    assert row(store, "SELECT state FROM permits WHERE permit_id = ?", (pid,))[0] == "EXPIRED"
+    assert audit_types(store)[before:] == ["permit_expired", "permit_unavailable"]
+    assert (
+        row(
+            store,
+            "SELECT count(*) FROM permit_transitions WHERE permit_id = ? AND to_state = 'EXPIRED'",
+            (pid,),
+        )[0]
+        == 1
+    )
 
 
 def test_commit_gate_refused_for_reserved_wrong_boot(env):

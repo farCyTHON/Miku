@@ -84,6 +84,18 @@ def test_injected_policy_success_path_uses_executor_and_trusted_context(tmp_path
         assert case.policy is not None
 
         async def scenario(session: ClientSession) -> tuple[Any, Any, Any]:
+            # M4.4: the first identical call carries no approval authority; the
+            # gateway answers with the structured approval_required error. The
+            # test operator approves through the real A2 path, then the client
+            # repeats the exact same call — the only authority it ever holds.
+            first = await session.call_tool(
+                "write_file", {"path": "created.txt", "content": "created through MCP"}
+            )
+            error = structured(first)
+            assert error["status"] == "error"
+            assert error["error"]["code"] == "approval_required"
+            approval_id = error["error"]["approval_id"]
+            case.approve_write(approval_id)
             write = await session.call_tool(
                 "write_file", {"path": "created.txt", "content": "created through MCP"}
             )

@@ -20,7 +20,13 @@ from tests.storage.support import Clock
 class IntegrityCase:
     """One real composition: workspace, server, store and settings together."""
 
-    def __init__(self, tmp_path: Path, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        clock: Clock | None = None,
+        workspace_id: str = "demo-workspace",
+        gateway_id: str = "miku-local",
+    ) -> None:
         if sys.platform != "win32":
             pytest.skip("The handle backend currently supports Windows x64/local NTFS only")
         self.tmp = tmp_path
@@ -28,11 +34,12 @@ class IntegrityCase:
         self.root.mkdir()
         self.state_dir = tmp_path / "state"
         self.clock = clock or Clock()
-        self.workspace = RestrictedWorkspace(self.root, "demo-workspace")
+        self.workspace = RestrictedWorkspace(self.root, workspace_id)
         self.settings = Settings(
             mcp_bearer_token=SecretStr(token_urlsafe(32)),
             workspace_root=self.root,
             state_dir=self.state_dir,
+            gateway_id=gateway_id,
         )
         self.executor = ToolExecutor(self.workspace)
         self.server = create_mcp_server(self.executor, self.settings)

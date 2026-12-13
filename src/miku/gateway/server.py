@@ -17,7 +17,7 @@ from mcp.types import INVALID_PARAMS, CallToolResult
 from pydantic import AnyHttpUrl, SecretStr, TypeAdapter, ValidationError
 from starlette.applications import Starlette
 
-from miku.authorization.service import ToolExecutor
+from miku.authorization.service import ApprovalRequiredError, ToolExecutor
 from miku.config import ConfigurationError, Settings, is_bearer_token_syntax
 from miku.domain.models import Identifier, RequestContext, ToolRequest
 from miku.workspace.errors import WorkspaceError
@@ -186,14 +186,20 @@ class GatewayDispatcher:
         )
 
     @staticmethod
-    def _failure(tool: str, request_id: object, code: str) -> CallToolResult:
+    def _failure(
+        tool: str, request_id: object, code: str, *, approval_id: str | None = None
+    ) -> CallToolResult:
+        error: dict[str, Any] = {"code": code}
+        if approval_id is not None:
+            # The approval UUID is not a secret and grants no authority (spec 13.2).
+            error["approval_id"] = approval_id
         return CallToolResult(
             content=[],
             structured_content={
                 "status": "error",
                 "tool": tool,
                 "request_id": str(request_id),
-                "error": {"code": code},
+                "error": error,
             },
             is_error=True,
         )
@@ -201,8 +207,16 @@ class GatewayDispatcher:
     async def execute(
         self, tool: str, ctx: Context[Any], arguments: dict[str, Any]
     ) -> CallToolResult:
-        """Build, authorize, and execute one typed request through ``ToolExecutor``."""
+        """Build, authorize, and execute one typed request through ``ToolExecutor``.
+
+        Write timeout semantics (spec 13.5): the worker is never abandoned for
+        ``write_file`` once it may hold a reservation, because reporting a
+        timeout while the operation can still commit would misreport the
+        outcome. A dispatcher-level timeout on a write is therefore always
+        ``execution_outcome_unknown``, never ``execution_timeout``.
+        """
         request_id = uuid4()
+        is_write = tool == "write_file"
         try:
             context = self.trusted_context(sdk_transport_session_id(ctx))
             request = ToolRequest.model_validate(
@@ -220,11 +234,15 @@ class GatewayDispatcher:
                         request,
                         max_execution_seconds=timeout,
                     ),
-                    abandon_on_cancel=True,
+                    abandon_on_cancel=not is_write,
                 )
             if scope.cancelled_caught:
+                if is_write:
+                    return self._failure(tool, request_id, "execution_outcome_unknown")
                 return self._failure(tool, request_id, "execution_timeout")
             return self._success(tool, request_id, result)
+        except ApprovalRequiredError as error:
+            return self._failure(tool, request_id, error.code, approval_id=error.approval_id)
         except WorkspaceError as error:
             return self._failure(tool, request_id, error.code)
         except (ValidationError, ValueError, TypeError):

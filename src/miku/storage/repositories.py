@@ -7,6 +7,7 @@ Raw sqlite errors never escape: public failures are closed ``StoreError`` codes.
 """
 
 import sqlite3
+import time
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -28,8 +29,13 @@ from miku.audit.chain import (
     PermitReservedPayload,
     PermitRevokedPayload,
     PermitUnavailablePayload,
+    PolicyDecidedPayload,
+    PolicyPhase,
+    PolicyRevisionMismatchPayload,
     QueueScope,
     RejectReason,
+    RequestReceivedPayload,
+    RequestRejectedPayload,
     ToolFingerprintMismatchPayload,
     ToolFingerprintsVerifiedPayload,
     WorkspaceInstanceMismatchPayload,
@@ -244,14 +250,15 @@ def reserve_permit(
     parent_path: str,
     target_name: str,
     staging_name: str,
-    unavailable_reason: PermitUnavailableReason = PermitUnavailableReason.NO_ACTIVE_PERMIT,
 ) -> None:
     """P1: conditional ISSUED→REDEEMING reservation, attempt row and audit, atomically.
 
-    The conditional update must affect exactly one row. On a miss nothing mutates
-    except the ``permit_unavailable`` audit event, which is itself durable evidence
-    of the refused redemption. Secret verification against the in-memory registry
-    happens in the M4.4 service above this storage primitive.
+    The conditional update must affect exactly one row. On a miss the cause is
+    classified from the row as seen inside this same write transaction, a due
+    permit is expired through P2 (``permit_expired``, transition row, content
+    deletion), and the ``permit_unavailable`` event commits as durable evidence
+    of the refused redemption. Secret verification against the in-memory
+    registry happens in the M4.4 service above this storage primitive.
     """
     permit_id, boot_id, attempt_id, request_id = (
         _uuid(permit_id),
@@ -269,18 +276,24 @@ def reserve_permit(
                 (now, permit_id, boot_id, now, secret_hash, intent_hash),
             )
             if cursor.rowcount != 1:
-                # No state mutated: the refusal itself is the outcome, and its audit
-                # event commits as durable evidence (spec 7.5). This is not an audit
-                # record for a rolled-back transition — no transition was attempted.
-                append_event(
+                # The reservation did not happen: the refusal itself is the outcome,
+                # and its audit event commits as durable evidence (spec 7.5). The only
+                # state change possible here is a genuine P2 for a due permit.
+                reason = _classify_reservation_miss(
                     conn,
-                    at=now,
-                    boot_id=boot_id,
-                    event_type=AuditEventType.PERMIT_UNAVAILABLE,
-                    actor_kind=ActorKind.EXECUTOR,
-                    payload=PermitUnavailablePayload(reason=unavailable_reason),
                     permit_id=permit_id,
+                    boot_id=boot_id,
+                    secret_hash=secret_hash,
+                    intent_hash=intent_hash,
+                    now=now,
+                )
+                _refuse_redemption_tx(
+                    conn,
+                    permit_id=permit_id,
+                    boot_id=boot_id,
                     request_id=request_id,
+                    reason=reason,
+                    now=now,
                 )
                 conn.execute("COMMIT")
                 conn.close()
@@ -329,16 +342,21 @@ def commit_gate(
     permit_id: str,
     staging_file_id: str,
     boot_id: str,
+    deadline_monotonic: float | None = None,
 ) -> None:
     """P5: attempt RESERVED→COMMIT_ISSUED at the commit gate, with audit, atomically.
 
     Refusal mutates nothing: the caller discards the staging file and finalizes
-    the attempt as FAILED through ``finalize_attempt``.
+    the attempt as FAILED through ``finalize_attempt``. The execution deadline is
+    re-checked inside the write transaction itself, so a commit gate evaluated
+    after the deadline cannot issue a commit (spec 13.5): no rename may follow.
     """
     attempt_id, permit_id, boot_id = _uuid(attempt_id), _uuid(permit_id), _uuid(boot_id)
     now = store.now_ms()
     try:
         with store.write_tx() as conn:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise StoreError(StoreFailure.COMMIT_GATE_REFUSED)
             row = conn.execute(
                 "SELECT p.state FROM permits p"
                 " JOIN execution_attempts a ON a.permit_id = p.permit_id"
@@ -470,6 +488,15 @@ def finalize_attempt(
                     audit_seq,
                 ),
             )
+            # The permit is now terminal and its approval necessarily APPROVED
+            # (terminal), so the spec 8.3 deletion guard is satisfied. Content
+            # deletion is part of THIS transaction: an audit or insert failure
+            # above rolls the deletion back with the transition (M4.4, I9).
+            conn.execute(
+                "DELETE FROM pending_contents WHERE approval_id ="
+                " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                (permit_id,),
+            )
     except BaseException as error:
         raise _store_error(error) from None
 
@@ -480,35 +507,145 @@ def expire_permit(store: StateStore, *, permit_id: str, boot_id: str) -> None:
     now = store.now_ms()
     try:
         with store.write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE permits SET state = 'EXPIRED', state_changed_at = ?"
-                " WHERE permit_id = ? AND state = 'ISSUED' AND expires_at <= ?",
-                (now, permit_id, now),
-            )
-            if cursor.rowcount != 1:
+            if not _expire_permit_tx(conn, permit_id=permit_id, boot_id=boot_id, now=now):
                 raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
-            audit_seq = append_event(
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def _expire_permit_tx(conn: sqlite3.Connection, *, permit_id: str, boot_id: str, now: int) -> bool:
+    """P2 inside the caller's write transaction; returns whether it applied.
+
+    The conditional update is the whole precondition: only an ``ISSUED`` permit
+    whose wall-clock deadline has passed changes. When it applies, the
+    ``permit_expired`` event, the terminal content deletion and the transition
+    row are written in the same transaction, so P2 is never half-recorded.
+    """
+    cursor = conn.execute(
+        "UPDATE permits SET state = 'EXPIRED', state_changed_at = ?"
+        " WHERE permit_id = ? AND state = 'ISSUED' AND expires_at <= ?",
+        (now, permit_id, now),
+    )
+    if cursor.rowcount != 1:
+        return False
+    audit_seq = append_event(
+        conn,
+        at=now,
+        boot_id=boot_id,
+        event_type=AuditEventType.PERMIT_EXPIRED,
+        actor_kind=ActorKind.SYSTEM,
+        payload=EmptyPayload(),
+        permit_id=permit_id,
+    )
+    # The permit is now terminal, so spec 8.3 permits content deletion:
+    # the approval is necessarily APPROVED (terminal) whenever a permit
+    # exists, and no active permit references it after the update above.
+    conn.execute(
+        "DELETE FROM pending_contents WHERE approval_id ="
+        " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+        (permit_id,),
+    )
+    conn.execute(
+        "INSERT INTO permit_transitions"
+        " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
+        " VALUES (?, 'ISSUED', 'EXPIRED', ?, 'system', NULL, NULL, ?)",
+        (permit_id, now, audit_seq),
+    )
+    return True
+
+
+def _classify_reservation_miss(
+    conn: sqlite3.Connection,
+    *,
+    permit_id: str,
+    boot_id: str,
+    secret_hash: str,
+    intent_hash: str,
+    now: int,
+) -> PermitUnavailableReason:
+    """The verified cause of a P1 conditional-update miss, read inside the same TX.
+
+    The checks mirror the conditional update's own predicates, so the reason is
+    the one the database actually refused on. ``no_active_permit`` is reported
+    only when the row is absent or no longer ``ISSUED``.
+    """
+    row = conn.execute(
+        "SELECT state, boot_id, expires_at, secret_hash, intent_hash FROM permits"
+        " WHERE permit_id = ?",
+        (permit_id,),
+    ).fetchone()
+    if row is None or row[0] != "ISSUED":
+        return PermitUnavailableReason.NO_ACTIVE_PERMIT
+    if row[1] != boot_id:
+        return PermitUnavailableReason.BOOT_MISMATCH
+    if int(row[2]) <= now:
+        return PermitUnavailableReason.EXPIRED
+    if row[3] != secret_hash:
+        return PermitUnavailableReason.SECRET_MISMATCH
+    if row[4] != intent_hash:
+        return PermitUnavailableReason.INTENT_MISMATCH
+    # Every predicate matches on re-read yet the update missed: nothing more
+    # specific is provable, so the generic closed reason is recorded.
+    return PermitUnavailableReason.NO_ACTIVE_PERMIT
+
+
+def _refuse_redemption_tx(
+    conn: sqlite3.Connection,
+    *,
+    permit_id: str,
+    boot_id: str,
+    request_id: str,
+    reason: PermitUnavailableReason,
+    now: int,
+) -> None:
+    """Record one refused redemption inside the caller's write transaction.
+
+    A due ``ISSUED`` permit is expired through the real P2 first, so the durable
+    state never contradicts an ``expired`` refusal. The ``permit_unavailable``
+    payload is the closed reason only: no secret, hash, content or native text.
+    """
+    _expire_permit_tx(conn, permit_id=permit_id, boot_id=boot_id, now=now)
+    append_event(
+        conn,
+        at=now,
+        boot_id=boot_id,
+        event_type=AuditEventType.PERMIT_UNAVAILABLE,
+        actor_kind=ActorKind.EXECUTOR,
+        payload=PermitUnavailablePayload(reason=reason),
+        permit_id=permit_id,
+        request_id=request_id,
+    )
+
+
+def refuse_redemption(
+    store: StateStore,
+    *,
+    permit_id: str,
+    boot_id: str,
+    request_id: str,
+    reason: PermitUnavailableReason,
+) -> None:
+    """Durably audit a redemption refused before P1, in one write transaction.
+
+    Used by the permit service for every pre-reservation refusal (spec 12.2,
+    13.4). If the audit append fails, the whole transaction — including any P2
+    it began — rolls back and the caller must deny with ``audit_unavailable``
+    (spec 12.5). The caller has already consumed the registry secret and must
+    never restore it, whatever this function's outcome.
+    """
+    permit_id, boot_id, request_id = _uuid(permit_id), _uuid(boot_id), _uuid(request_id)
+    if type(reason) is not PermitUnavailableReason:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            _refuse_redemption_tx(
                 conn,
-                at=now,
-                boot_id=boot_id,
-                event_type=AuditEventType.PERMIT_EXPIRED,
-                actor_kind=ActorKind.SYSTEM,
-                payload=EmptyPayload(),
                 permit_id=permit_id,
-            )
-            # The permit is now terminal, so spec 8.3 permits content deletion:
-            # the approval is necessarily APPROVED (terminal) whenever a permit
-            # exists, and no active permit references it after the update above.
-            conn.execute(
-                "DELETE FROM pending_contents WHERE approval_id ="
-                " (SELECT approval_id FROM permits WHERE permit_id = ?)",
-                (permit_id,),
-            )
-            conn.execute(
-                "INSERT INTO permit_transitions"
-                " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
-                " VALUES (?, 'ISSUED', 'EXPIRED', ?, 'system', NULL, NULL, ?)",
-                (permit_id, now, audit_seq),
+                boot_id=boot_id,
+                request_id=request_id,
+                reason=reason,
+                now=now,
             )
     except BaseException as error:
         raise _store_error(error) from None
@@ -642,37 +779,18 @@ def _lazy_expire_pair_tx(
         (session_id, intent_hash, now),
     ).fetchall()
     for (permit_id,) in due_permits:
-        cursor = conn.execute(
-            "UPDATE permits SET state = 'EXPIRED', state_changed_at = ?"
-            " WHERE permit_id = ? AND state = 'ISSUED'",
-            (now, permit_id),
-        )
-        if cursor.rowcount != 1:
+        if not _expire_permit_tx(conn, permit_id=permit_id, boot_id=boot_id, now=now):
             raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
-        audit_seq = append_event(
-            conn,
-            at=now,
-            boot_id=boot_id,
-            event_type=AuditEventType.PERMIT_EXPIRED,
-            actor_kind=ActorKind.SYSTEM,
-            payload=EmptyPayload(),
-            permit_id=permit_id,
-        )
-        conn.execute(
-            "DELETE FROM pending_contents WHERE approval_id ="
-            " (SELECT approval_id FROM permits WHERE permit_id = ?)",
-            (permit_id,),
-        )
-        conn.execute(
-            "INSERT INTO permit_transitions"
-            " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
-            " VALUES (?, 'ISSUED', 'EXPIRED', ?, 'system', NULL, NULL, ?)",
-            (permit_id, now, audit_seq),
-        )
 
 
 def decide_admission(
-    store: StateStore, *, session_id: str, intent_hash: str, boot_id: str
+    store: StateStore,
+    *,
+    session_id: str,
+    intent_hash: str,
+    boot_id: str,
+    entry_request_id: str | None = None,
+    entry_revision: str | None = None,
 ) -> AdmissionDecision:
     """The admission rules of spec 7.6 inside one BEGIN IMMEDIATE transaction.
 
@@ -680,8 +798,18 @@ def decide_admission(
     remains the decision authority; the database supplies the consistent rows.
     Approval creation itself is M4.3; a CREATE_APPROVAL result only licenses that
     later transaction, which must re-check under its own write lock.
+
+    When the permit gate supplies ``entry_request_id`` and ``entry_revision``
+    (M4.4), the call's request-entry Allow is recorded as ``policy_decided`` in
+    this same transaction. Its phase is ``redeem`` exactly when this admission
+    decision is to redeem an issued permit and ``initial`` otherwise, so the
+    phase is never guessed. An audit failure rolls back the whole admission.
     """
     boot_id = _uuid(boot_id)
+    if (entry_request_id is None) != (entry_revision is None):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    if entry_request_id is not None:
+        entry_request_id = _uuid(entry_request_id)
     now = store.now_ms()
     try:
         with store.write_tx() as conn:
@@ -707,6 +835,25 @@ def decide_admission(
                 )
             except (PermitDomainError, ValueError):
                 raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED) from None
+            if entry_request_id is not None:
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=boot_id,
+                    event_type=AuditEventType.POLICY_DECIDED,
+                    actor_kind=ActorKind.EXECUTOR,
+                    payload=PolicyDecidedPayload(
+                        phase=(
+                            PolicyPhase.REDEEM
+                            if decision is Admission.REDEEM_ISSUED_PERMIT
+                            else PolicyPhase.INITIAL
+                        ),
+                        effect="allow",
+                        reason="policy_allowed",
+                        policy_revision=cast(str, entry_revision),
+                    ),
+                    request_id=entry_request_id,
+                )
             if decision is Admission.RETURN_PENDING_APPROVAL:
                 append_event(
                     conn,
@@ -1826,6 +1973,185 @@ _PERMIT_COLS = (
     "state_changed_at",
     "terminal_reason",
 )
+
+
+# --- M4.4 executor-path audit events (spec 12.2, 13.3) ---------------------------------
+#
+# These events record facts that change no permit or approval state, so each is
+# appended in its own write transaction (two related events share one). Every
+# function is bound to one event type and one frozen payload model; there is no
+# generic event or payload setter. Failure raises a closed StoreError and the
+# caller must deny (spec 12.5).
+
+
+def _append_executor_events(
+    store: StateStore,
+    *,
+    boot_id: str,
+    request_id: str | None,
+    permit_id: str | None,
+    events: tuple[tuple[AuditEventType, AuditPayload], ...],
+) -> None:
+    boot_id = _uuid(boot_id)
+    if request_id is not None:
+        request_id = _uuid(request_id)
+    if permit_id is not None:
+        permit_id = _uuid(permit_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            for event_type, payload in events:
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=boot_id,
+                    event_type=event_type,
+                    actor_kind=ActorKind.EXECUTOR,
+                    payload=payload,
+                    permit_id=permit_id,
+                    request_id=request_id,
+                )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def audit_request_received(
+    store: StateStore, *, boot_id: str, request_id: str, payload: RequestReceivedPayload
+) -> None:
+    """``request_received`` for one revalidated executor request."""
+    if type(payload) is not RequestReceivedPayload:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    _append_executor_events(
+        store,
+        boot_id=boot_id,
+        request_id=request_id,
+        permit_id=None,
+        events=((AuditEventType.REQUEST_RECEIVED, payload),),
+    )
+
+
+def audit_request_rejected(
+    store: StateStore, *, boot_id: str, request_id: str | None, payload: RequestRejectedPayload
+) -> None:
+    """``request_rejected``; ``request_id`` is None only when no trusted id exists."""
+    if type(payload) is not RequestRejectedPayload:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    _append_executor_events(
+        store,
+        boot_id=boot_id,
+        request_id=request_id,
+        permit_id=None,
+        events=((AuditEventType.REQUEST_REJECTED, payload),),
+    )
+
+
+def audit_policy_decided(
+    store: StateStore,
+    *,
+    boot_id: str,
+    request_id: str,
+    payload: PolicyDecidedPayload,
+    permit_id: str | None = None,
+) -> None:
+    """``policy_decided`` recorded by the executor (phases ``initial`` and ``pre_io``).
+
+    ``redeem`` is refused here: it is recorded only by ``decide_admission``, in
+    the transaction that decides the call redeems.
+    """
+    if type(payload) is not PolicyDecidedPayload or payload.phase is PolicyPhase.REDEEM:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    _append_executor_events(
+        store,
+        boot_id=boot_id,
+        request_id=request_id,
+        permit_id=permit_id,
+        events=((AuditEventType.POLICY_DECIDED, payload),),
+    )
+
+
+def audit_policy_revision_mismatch(
+    store: StateStore,
+    *,
+    boot_id: str,
+    request_id: str,
+    mismatch: PolicyRevisionMismatchPayload,
+    decision: PolicyDecidedPayload | None = None,
+    permit_id: str | None = None,
+) -> None:
+    """``policy_revision_mismatch``, optionally preceded in the same transaction
+    by the ``policy_decided`` event of the evaluation that produced it."""
+    if type(mismatch) is not PolicyRevisionMismatchPayload:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    if mismatch.observed_revision == mismatch.expected_revision:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    events: tuple[tuple[AuditEventType, AuditPayload], ...] = (
+        (AuditEventType.POLICY_REVISION_MISMATCH, mismatch),
+    )
+    if decision is not None:
+        if type(decision) is not PolicyDecidedPayload or decision.phase is not mismatch.phase:
+            raise StoreError(StoreFailure.INVALID_INPUT)
+        events = ((AuditEventType.POLICY_DECIDED, decision), *events)
+    _append_executor_events(
+        store, boot_id=boot_id, request_id=request_id, permit_id=permit_id, events=events
+    )
+
+
+def audit_intent_rejected(
+    store: StateStore,
+    *,
+    boot_id: str,
+    request_id: str,
+    decision: PolicyDecidedPayload,
+    rejection: RequestRejectedPayload,
+) -> None:
+    """The request-entry Allow and the intent-construction rejection that
+    followed it, in one transaction."""
+    if type(decision) is not PolicyDecidedPayload or type(rejection) is not RequestRejectedPayload:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    _append_executor_events(
+        store,
+        boot_id=boot_id,
+        request_id=request_id,
+        permit_id=None,
+        events=(
+            (AuditEventType.POLICY_DECIDED, decision),
+            (AuditEventType.REQUEST_REJECTED, rejection),
+        ),
+    )
+
+
+def get_permit_redemption_row(store: StateStore, *, permit_id: str) -> dict[str, object] | None:
+    """Redemption-time verification fields for the permit service ONLY (M4.4).
+
+    Unlike the control-plane query this selects ``secret_hash`` and
+    ``binding_digest`` — never for display, only for in-process recomputation
+    inside the redemption path. It must never be wired to any API surface.
+    """
+    columns = (
+        "permit_id",
+        "state",
+        "boot_id",
+        "intent_hash",
+        "binding_digest",
+        "secret_hash",
+        "policy_revision",
+        "tool_fingerprint",
+        "tool_set_fingerprint",
+        "workspace_instance_id",
+        "expires_at",
+    )
+    permit_id = _uuid(permit_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                "SELECT " + ", ".join(columns) + " FROM permits WHERE permit_id = ?",
+                (permit_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(zip(columns, row, strict=True))
+    except BaseException as error:
+        raise _store_error(error) from None
 
 
 def get_permit_row(store: StateStore, *, permit_id: str) -> dict[str, object] | None:

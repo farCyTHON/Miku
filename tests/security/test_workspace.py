@@ -120,9 +120,13 @@ def test_hard_link_is_rejected(workspace_case, tool):
         RestrictedWorkspace(case.root, case.context.workspace_id) as workspace,
         pytest.raises(WorkspaceError, match="unsafe_entry"),
     ):
-        ToolExecutor(workspace, policy_engine=case.policy).execute(
-            case.request(tool, "." if tool == "list_files" else "linked.txt", "unauthorized")
-        )
+        executor = ToolExecutor(workspace, policy_engine=case.policy, permits=case.permits.service)
+        if tool == "write_file":
+            case.permits.approved_write("linked.txt", "unauthorized", executor=executor)
+        else:
+            executor.execute(
+                case.request(tool, "." if tool == "list_files" else "linked.txt", "unauthorized")
+            )
     assert (case.outside / "canary.txt").read_bytes() == b"OUTSIDE_SECRET_CANARY"
 
 
@@ -162,7 +166,7 @@ def test_policy_time_parent_swap_is_blocked_by_held_handles(workspace_case):
 
         def evaluate(self, request, resource):
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 3:
                 try:
                     (case.root / "nested").rename(case.outside / "moved")
                 except OSError:
@@ -170,8 +174,8 @@ def test_policy_time_parent_swap_is_blocked_by_held_handles(workspace_case):
             return case.policy.evaluate(request, resource)
 
     policy = SwapPolicy()
-    executor = ToolExecutor(case.workspace, policy_engine=policy)
-    executor.execute(case.request("write_file", "nested/new.txt", "authorized"))
+    executor = ToolExecutor(case.workspace, policy_engine=policy, permits=case.permits.service)
+    case.permits.approved_write("nested/new.txt", "authorized", executor=executor)
     assert policy.blocked
     assert not (case.outside / "moved").exists()
     assert (case.root / "nested" / "new.txt").read_text() == "authorized"
@@ -186,7 +190,7 @@ def test_existing_file_swap_is_blocked_between_authorization_and_write(workspace
 
         def evaluate(self, request, resource):
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 3:
                 try:
                     (case.root / "notes.txt").unlink()
                 except OSError:
@@ -194,9 +198,8 @@ def test_existing_file_swap_is_blocked_between_authorization_and_write(workspace
             return case.policy.evaluate(request, resource)
 
     policy = SwapPolicy()
-    ToolExecutor(case.workspace, policy_engine=policy).execute(
-        case.request("write_file", "notes.txt", "authorized")
-    )
+    executor = ToolExecutor(case.workspace, policy_engine=policy, permits=case.permits.service)
+    case.permits.approved_write("notes.txt", "authorized", executor=executor)
     assert policy.blocked
     assert (case.root / "notes.txt").read_text() == "authorized"
 
@@ -209,14 +212,15 @@ def test_new_target_race_does_not_replace_an_intervening_file(workspace_case):
 
         def evaluate(self, request, resource):
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 3:
                 (case.root / "new.txt").write_bytes(b"INTERVENING")
             return case.policy.evaluate(request, resource)
 
+    executor = ToolExecutor(
+        case.workspace, policy_engine=RacePolicy(), permits=case.permits.service
+    )
     with pytest.raises(WorkspaceError):
-        ToolExecutor(case.workspace, policy_engine=RacePolicy()).execute(
-            case.request("write_file", "new.txt", "must not overwrite")
-        )
+        case.permits.approved_write("new.txt", "must not overwrite", executor=executor)
     assert (case.root / "new.txt").read_bytes() == b"INTERVENING"
 
 
@@ -230,14 +234,15 @@ def test_new_target_junction_race_is_not_followed(workspace_case):
 
         def evaluate(self, request, resource):
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 3:
                 _winapi.CreateJunction(str(case.outside), str(case.root / "new.txt"))
             return case.policy.evaluate(request, resource)
 
+    executor = ToolExecutor(
+        case.workspace, policy_engine=RacePolicy(), permits=case.permits.service
+    )
     with pytest.raises(WorkspaceError):
-        ToolExecutor(case.workspace, policy_engine=RacePolicy()).execute(
-            case.request("write_file", "new.txt", "must not follow")
-        )
+        case.permits.approved_write("new.txt", "must not follow", executor=executor)
     assert (case.root / "new.txt").lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
     assert (case.outside / "canary.txt").read_bytes() == b"OUTSIDE_SECRET_CANARY"
     assert sorted(p.name for p in case.outside.iterdir()) == ["canary.txt"]
@@ -276,15 +281,14 @@ def test_new_hard_link_after_preparation_is_detected_before_data_access(workspac
 
         def evaluate(self, request, resource):
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 3:
                 os.link(case.root / "notes.txt", case.outside / "alias.txt")
             return case.policy.evaluate(request, resource)
 
     policy = LinkPolicy()
+    executor = ToolExecutor(case.workspace, policy_engine=policy, permits=case.permits.service)
     with pytest.raises(WorkspaceError, match="unsafe_entry"):
-        ToolExecutor(case.workspace, policy_engine=policy).execute(
-            case.request("write_file", "notes.txt", "must not write")
-        )
+        case.permits.approved_write("notes.txt", "must not write", executor=executor)
     assert (case.outside / "alias.txt").read_bytes() == b"Synthetic notes.\n"
     assert (case.root / "notes.txt").read_bytes() == b"Synthetic notes.\n"
 

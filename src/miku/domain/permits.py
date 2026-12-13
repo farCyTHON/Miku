@@ -728,11 +728,17 @@ class PermitUnavailableReason(StrEnum):
     """Audit-only detail; MCP responses expose only ``permit_unavailable``."""
 
     NO_ACTIVE_PERMIT = "no_active_permit"
+    # No in-memory registry entry exists for an ISSUED row: a replay after
+    # consumption, a restart survivor or a forged row. Indistinguishable by
+    # construction, and deliberately not reported as a verified secret mismatch.
+    SECRET_UNAVAILABLE = "secret_unavailable"
     SECRET_MISMATCH = "secret_mismatch"
     EXPIRED = "expired"
+    BINDING_MISMATCH = "binding_mismatch"
     INTENT_MISMATCH = "intent_mismatch"
     REVISION_MISMATCH = "revision_mismatch"
     FINGERPRINT_MISMATCH = "fingerprint_mismatch"
+    WORKSPACE_INSTANCE_MISMATCH = "workspace_instance_mismatch"
     BOOT_MISMATCH = "boot_mismatch"
     OPERATION_IN_PROGRESS = "operation_in_progress"
 

@@ -22,7 +22,7 @@ def test_valid_operations_use_the_same_authorization_boundary(workspace_case):
     listing = case.run("list_files", "nested")
     assert isinstance(listing, FileListing)
     assert [(entry.name, entry.kind) for entry in listing.entries] == [("new.txt", "file")]
-    assert len(case.policy.calls) == 6
+    assert len(case.policy.calls) == 7
     assert isinstance(case.policy.calls[0][1], FileResource)
     assert case.policy.calls[0][1].path == "nested/new.txt"
     # Milestone 3 prerequisite: subdirectory listings authorize the exact directory.
@@ -102,9 +102,11 @@ def test_policy_errors_or_changes_at_execution_time_have_no_side_effect(workspac
                 effect="allow", reason="policy_allowed", policy_revision="sha256:" + "2" * 64
             )
 
-    executor = ToolExecutor(case.workspace, policy_engine=ChangingPolicy())
+    executor = ToolExecutor(
+        case.workspace, policy_engine=ChangingPolicy(), permits=case.permits.service
+    )
     with pytest.raises(WorkspaceError) as error:
-        executor.execute(case.request("write_file", "notes.txt", "unauthorized"))
+        case.permits.approved_write("notes.txt", "unauthorized", executor=executor)
     assert error.value.code in ("policy_error", "policy_denied")
     assert "SECRET_CANARY" not in str(error.value)
     assert (case.root / "notes.txt").read_bytes() == before
@@ -122,9 +124,11 @@ def test_revoked_new_write_does_not_create_a_file(workspace_case):
                 return case.policy.evaluate(request, resource)
             return AuthorizationDecision()
 
-    executor = ToolExecutor(case.workspace, policy_engine=RevokingPolicy())
+    executor = ToolExecutor(
+        case.workspace, policy_engine=RevokingPolicy(), permits=case.permits.service
+    )
     with pytest.raises(WorkspaceError, match="policy_denied"):
-        executor.execute(case.request("write_file", "new.txt", "unauthorized"))
+        case.permits.approved_write("new.txt", "unauthorized", executor=executor)
     assert not (case.root / "new.txt").exists()
 
 
@@ -156,13 +160,13 @@ def test_byte_limits_apply_to_reads_and_utf8_writes(workspace_case):
     with RestrictedWorkspace(
         case.root, case.context.workspace_id, limits=WorkspaceLimits(max_file_bytes=4)
     ) as workspace:
-        executor = ToolExecutor(workspace, policy_engine=case.policy)
+        executor = ToolExecutor(workspace, policy_engine=case.policy, permits=case.permits.service)
         with pytest.raises(WorkspaceError, match="limit_exceeded"):
             executor.execute(case.request("read_file", "notes.txt"))
         with pytest.raises(WorkspaceError, match="limit_exceeded"):
             executor.execute(case.request("write_file", "new.txt", "\u00e9" * 3))
         assert not (case.root / "new.txt").exists()
-        executor.execute(case.request("write_file", "new.txt", "\u00e9" * 2))
+        case.permits.approved_write("new.txt", "\u00e9" * 2, executor=executor)
         assert (case.root / "new.txt").read_bytes() == ("\u00e9" * 2).encode()
 
 
@@ -178,10 +182,13 @@ def test_oversized_existing_file_is_not_read_or_overwritten(workspace_case, monk
     with RestrictedWorkspace(
         case.root, case.context.workspace_id, limits=WorkspaceLimits(max_file_bytes=4)
     ) as workspace:
-        executor = ToolExecutor(workspace, policy_engine=case.policy)
+        executor = ToolExecutor(workspace, policy_engine=case.policy, permits=case.permits.service)
         for tool in ("read_file", "write_file"):
             with pytest.raises(WorkspaceError, match="limit_exceeded"):
-                executor.execute(case.request(tool, "notes.txt", "new"))
+                if tool == "write_file":
+                    case.permits.approved_write("notes.txt", "new", executor=executor)
+                else:
+                    executor.execute(case.request(tool, "notes.txt", "new"))
     assert (case.root / "notes.txt").read_bytes() == before
 
 

@@ -109,8 +109,17 @@ class RestrictedWorkspace:
         parts: tuple[str, ...],
         content: bytes | None,
         authorize: Callable[[], None],
+        *,
+        staging_name: str | None = None,
+        commit_gate: "Callable[[tuple[int, int, int]], None] | None" = None,
     ) -> ToolResult:
-        """Called only by ToolExecutor; authorize again after handles are checked."""
+        """Called only by ToolExecutor; authorize again after handles are checked.
+
+        For permit-gated writes (M4.4) the executor supplies the staging name
+        recorded in the execution-attempt row and the commit-gate callback;
+        the workspace never generates a second name and never learns what a
+        permit is beyond the callback it must invoke before the rename.
+        """
         with self._lock, ExitStack() as stack:
             if self._closed:
                 raise WorkspaceError("workspace_closed")
@@ -149,7 +158,14 @@ class RestrictedWorkspace:
             if write:
                 if content is None:
                     raise WorkspaceError("invalid_content")
-                return self._write_file(parent, parts[-1], handle, content)
+                return self._write_file(
+                    parent,
+                    parts[-1],
+                    handle,
+                    content,
+                    staging_name=staging_name,
+                    commit_gate=commit_gate,
+                )
             if handle is None:
                 raise WorkspaceError("filesystem_unavailable")
             return self._read_file(handle, info.size)
@@ -180,9 +196,25 @@ class RestrictedWorkspace:
             raise WorkspaceError("invalid_content") from None
 
     def _write_file(
-        self, parent: "Handle", name: str, handle: "Handle | None", content: bytes
+        self,
+        parent: "Handle",
+        name: str,
+        handle: "Handle | None",
+        content: bytes,
+        *,
+        staging_name: str | None = None,
+        commit_gate: "Callable[[tuple[int, int, int]], None] | None" = None,
     ) -> WriteReceipt:
-        staging_name = ".miku-stage-" + secrets.token_hex(32) + ".tmp"
+        """Stage exact bytes, pass the commit gate, then rename exactly once.
+
+        The rename is the point of no return: afterwards the handle refers to
+        the committed target, so the discard-by-handle cleanup path must never
+        run. Post-rename verification proves the committed identity equals the
+        identity recorded at the commit gate; any verification failure means
+        the outcome cannot be proven, never an ordinary failure.
+        """
+        if staging_name is None:
+            staging_name = ".miku-stage-" + secrets.token_hex(32) + ".tmp"
         created = self._native.open_child(
             parent, staging_name, directory=False, write=True, create=True
         )
@@ -199,6 +231,11 @@ class RestrictedWorkspace:
                     raise WorkspaceError("unsafe_entry")
                 if not self._native.inspect_handle(parent).directory:
                     raise WorkspaceError("unsafe_entry")
+                staged_identity = info.identity
+                if commit_gate is not None:
+                    # The durable COMMIT_ISSUED record must commit inside this
+                    # callback, before the rename below can happen (spec 9.2).
+                    commit_gate(staged_identity)
                 if handle is not None:
                     # Replacement cannot occur while our old exclusive handle is open.
                     # The following rename never follows a substituted destination link.
@@ -207,4 +244,12 @@ class RestrictedWorkspace:
             except BaseException:
                 self._native.discard_created(created)
                 raise
+            # The rename committed: the handle now refers to the target. Nothing
+            # past this line may discard, and nothing here may be re-executed.
+            try:
+                renamed = self._native.inspect_handle(created, expected_name=name)
+            except WorkspaceError:
+                raise WorkspaceError("execution_outcome_unknown") from None
+            if renamed.directory or renamed.identity != staged_identity:
+                raise WorkspaceError("execution_outcome_unknown")
         return WriteReceipt(bytes_written=len(content))

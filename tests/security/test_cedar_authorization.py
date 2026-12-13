@@ -60,7 +60,9 @@ class RecordingCedar:
 def cedar_case(workspace_case):
     seed(workspace_case.root)
     policy = RecordingCedar(engine())
-    executor = ToolExecutor(workspace_case.workspace, policy_engine=policy)
+    executor = ToolExecutor(
+        workspace_case.workspace, policy_engine=policy, permits=workspace_case.permits.service
+    )
     return workspace_case, executor, policy
 
 
@@ -68,20 +70,33 @@ def derived_file(path: str) -> FileResource:
     return FileResource(workspace_id="test-workspace", path=path)
 
 
-def run(executor: ToolExecutor, tool: str, path: str, content: str = "x"):
-    return executor.execute(request(tool, path, content=content))
+def run(case, executor: ToolExecutor, tool: str, path: str, content: str = "x"):
+    """M4.4: Cedar-allowed writes drive the real approval/permit flow.
+
+    Denials still surface from the first call — Cedar Deny precedes any
+    approval creation, so the deny path assertions are unchanged.
+    """
+    if tool != "write_file":
+        return executor.execute(request(tool, path, content=content))
+    return case.permits.approved_write_request(
+        lambda: request(tool, path, content=content), executor=executor
+    )
 
 
 def test_cedar_allows_only_policy_scoped_operations(cedar_case):
     case, executor, policy = cedar_case
-    root = run(executor, "list_files", ".")
+    root = run(case, executor, "list_files", ".")
     assert isinstance(root, FileListing)
     assert policy.resources[-1] == WorkspaceResource(workspace_id="test-workspace")
-    public = run(executor, "list_files", "public")
+    public = run(case, executor, "list_files", "public")
     assert [entry.name for entry in public.entries] == ["nested", "notes.txt", "secret.txt"]
     assert policy.resources[-1] == DirectoryResource(workspace_id="test-workspace", path="public")
-    assert run(executor, "read_file", "public/notes.txt") == FileContent(content="public notes\n")
-    assert run(executor, "write_file", "drafts/new.txt", "draft") == WriteReceipt(bytes_written=5)
+    assert run(case, executor, "read_file", "public/notes.txt") == FileContent(
+        content="public notes\n"
+    )
+    assert run(case, executor, "write_file", "drafts/new.txt", "draft") == WriteReceipt(
+        bytes_written=5
+    )
     assert (case.root / "drafts" / "new.txt").read_bytes() == b"draft"
 
 
@@ -107,13 +122,14 @@ def test_cedar_denials_have_no_filesystem_side_effects(cedar_case, tool, path):
     before = snapshot(case.root)
     outside_before = snapshot(case.outside)
     with pytest.raises(WorkspaceError) as error:
-        run(executor, tool, path, content="MUST_NOT_BE_WRITTEN")
+        run(case, executor, tool, path, content="MUST_NOT_BE_WRITTEN")
     assert error.value.code == "policy_denied"
     assert snapshot(case.root) == before
     assert snapshot(case.outside) == outside_before
 
 
 def test_cedar_denies_other_workspace_policies_without_side_effects(workspace_case):
+    case = workspace_case
     seed(workspace_case.root)
     other = engine(
         policies='permit (principal, action, resource) when { context.workspaceId == "elsewhere" };'
@@ -126,12 +142,13 @@ def test_cedar_denies_other_workspace_policies_without_side_effects(workspace_ca
         ("write_file", "x.txt"),
     ]:
         with pytest.raises(WorkspaceError) as error:
-            run(executor, tool, path)
+            run(case, executor, tool, path)
         assert error.value.code == "policy_denied"
     assert snapshot(workspace_case.root) == before
 
 
 def test_cedar_policy_error_blocks_execution(workspace_case):
+    case = workspace_case
     """Allow with an evaluation error is a deny decision, never execution.
 
     The engine reports reason ``policy_error``; ToolExecutor maps every non-allow
@@ -145,7 +162,7 @@ def test_cedar_policy_error_blocks_execution(workspace_case):
     executor = ToolExecutor(workspace_case.workspace, policy_engine=erroring)
     before = snapshot(workspace_case.root)
     with pytest.raises(WorkspaceError) as error:
-        run(executor, "write_file", "drafts/x.txt")
+        run(case, executor, "write_file", "drafts/x.txt")
     assert error.value.code == "policy_denied"
     decision = erroring.evaluate(
         request("write_file", "drafts/x.txt"), derived_file("drafts/x.txt")
@@ -155,10 +172,10 @@ def test_cedar_policy_error_blocks_execution(workspace_case):
 
 
 def test_traversal_never_reaches_cedar(cedar_case):
-    _, executor, policy = cedar_case
+    case, executor, policy = cedar_case
     for path in ["../outside/canary.txt", "public/../private/notes.txt", "C:/Windows", "./public"]:
         with pytest.raises(WorkspaceError) as error:
-            run(executor, "read_file", path)
+            run(case, executor, "read_file", path)
         assert error.value.code == "invalid_path"
     assert policy.resources == []
 

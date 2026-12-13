@@ -11,16 +11,18 @@ credential or write content ever enters a payload (spec 12.4).
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Final, Literal, Self
 from uuid import uuid4
 
-from pydantic import StringConstraints, TypeAdapter, ValidationError
+from pydantic import Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 from miku.domain import canonical
-from miku.domain.models import StrictModel
+from miku.domain.models import DecisionEffect, DecisionReason, Identifier, Revision, StrictModel
 from miku.domain.permits import (
     AttemptError,
     CancelReason,
+    Digest,
+    IntentResource,
     OutcomeSource,
     PermitUnavailableReason,
     RevokeReason,
@@ -129,6 +131,110 @@ class ExecutionFailedPayload(StrictModel):
 class ExecutionIndeterminatePayload(StrictModel):
     attempt_id: str
     outcome_source: OutcomeSource
+
+
+# --- M4.4 executor-path events (spec 12.2, 13.3) -------------------------------------
+
+
+class PolicyPhase(StrEnum):
+    """Which Cedar evaluation a decision event records.
+
+    ``initial``: the request-entry evaluation of a call that does not redeem a
+    permit. ``redeem``: the request-entry evaluation of a call whose admission
+    decision, taken in the same transaction as this event, is to redeem an
+    issued permit. ``pre_io``: the evaluation in the executor's pre-I/O
+    ``authorize()`` callback, after workspace handles are open.
+    """
+
+    INITIAL = "initial"
+    REDEEM = "redeem"
+    PRE_IO = "pre_io"
+
+
+class RevisionMismatchReason(StrEnum):
+    """Which revision comparison failed."""
+
+    # Request-entry revision differs from the composition-fixed boot revision.
+    BOOT_REVISION_MISMATCH = "boot_revision_mismatch"
+    # Pre-I/O revision differs from the request-entry revision of the same call.
+    EVALUATION_REVISION_DRIFT = "evaluation_revision_drift"
+
+
+class RequestRejectStage(StrEnum):
+    """Where validation stopped a request before any protected execution."""
+
+    # The executor could not revalidate its input; no trusted request id exists.
+    REQUEST = "request"
+    # Executor checks after receipt: workspace, path, content, size, deadline.
+    VALIDATION = "validation"
+    # Canonical intent construction at the permit gate.
+    INTENT = "intent"
+
+
+class RequestRejectCode(StrEnum):
+    """The closed subset of ``FailureCode`` a validation rejection can carry."""
+
+    INVALID_REQUEST = "invalid_request"
+    INVALID_PATH = "invalid_path"
+    INVALID_CONTENT = "invalid_content"
+    LIMIT_EXCEEDED = "limit_exceeded"
+    WORKSPACE_MISMATCH = "workspace_mismatch"
+    EXECUTION_TIMEOUT = "execution_timeout"
+
+
+ABSENT_REVISION: Final = "absent"
+"""Closed marker for a decision the policy engine returned without a revision
+(for example deny-all, or a fail-closed engine error). The audit hash format
+(``miku-audit/1`` over MJ1) admits no ``null``, and this marker can never be
+mistaken for a revision, which must match ``sha256:<64 hex>``."""
+
+
+class RequestReceivedPayload(StrictModel):
+    """A revalidated request entered the executor. Trusted identities only:
+    no arguments, path or content are recorded (spec 12.4)."""
+
+    tool: Literal["list_files", "read_file", "write_file"]
+    gateway_id: Identifier
+    agent_id: Identifier
+    session_id: Identifier
+    workspace_id: Identifier
+
+
+class RequestRejectedPayload(StrictModel):
+    """Validation stopped the request; the closed code is the only detail."""
+
+    stage: RequestRejectStage
+    code: RequestRejectCode
+
+
+class PolicyDecidedPayload(StrictModel):
+    """One Cedar evaluation that actually returned a decision."""
+
+    phase: PolicyPhase
+    effect: DecisionEffect
+    reason: DecisionReason
+    policy_revision: Revision | Literal["absent"]
+    # Omit rather than serialize null: earlier MJ1 records must round-trip unchanged.
+    intent_hash: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource: IntentResource | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_resource_binding(self) -> Self:
+        """Legacy decisions can omit the target, but a target requires an initial digest."""
+        if self.resource is not None and (
+            self.phase is not PolicyPhase.INITIAL or self.intent_hash is None
+        ):
+            raise ValueError("resource requires an initial decision with an intent hash")
+        return self
+
+
+class PolicyRevisionMismatchPayload(StrictModel):
+    """An observed revision comparison failure; both revisions are real values."""
+
+    phase: PolicyPhase
+    reason: RevisionMismatchReason
+    expected_revision: Revision
+    observed_revision: Revision
 
 
 class WorkspaceMismatchReason(StrEnum):
@@ -274,6 +380,10 @@ AuditPayload = (
     | PermitUnavailablePayload
     | PermitRevokedPayload
     | PermitReservedPayload
+    | RequestReceivedPayload
+    | RequestRejectedPayload
+    | PolicyDecidedPayload
+    | PolicyRevisionMismatchPayload
     | CommitIssuedPayload
     | ExecutionCommittedPayload
     | ExecutionFailedPayload
@@ -326,6 +436,11 @@ PAYLOAD_MODELS: dict[AuditEventType, type[AuditPayload]] = {
     AuditEventType.WORKSPACE_INSTANCE_MISMATCH: WorkspaceInstanceMismatchPayload,
     AuditEventType.TOOL_FINGERPRINTS_VERIFIED: ToolFingerprintsVerifiedPayload,
     AuditEventType.TOOL_FINGERPRINT_MISMATCH: ToolFingerprintMismatchPayload,
+    # M4.4 executor-path events.
+    AuditEventType.REQUEST_RECEIVED: RequestReceivedPayload,
+    AuditEventType.REQUEST_REJECTED: RequestRejectedPayload,
+    AuditEventType.POLICY_DECIDED: PolicyDecidedPayload,
+    AuditEventType.POLICY_REVISION_MISMATCH: PolicyRevisionMismatchPayload,
 }
 
 _UuidText = TypeAdapter(

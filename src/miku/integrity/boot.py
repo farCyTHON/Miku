@@ -92,6 +92,8 @@ async def verify_startup_integrity(
     workspace: RestrictedWorkspace,
     server: MCPServer,
     settings: Settings,
+    *,
+    policy_revision: str = DENY_ALL_POLICY_REVISION,
 ) -> BootState:
     """Verify workspace instance and tool contract, then register one trusted boot.
 
@@ -162,7 +164,7 @@ async def verify_startup_integrity(
         gateway_id=settings.gateway_id,
         workspace_id=workspace_id,
         workspace_instance_id=instance_id,
-        policy_revision=DENY_ALL_POLICY_REVISION,
+        policy_revision=policy_revision,
         tool_set_fingerprint=tool_set,
         miku_version=miku_version(),
         mcp_version=sdk_version(),
@@ -181,7 +183,7 @@ async def verify_startup_integrity(
         tool_server=f"{SERVER_NAME}/{SERVER_VERSION}",
         tool_fingerprints=ToolFingerprints(**per_tool),
         tool_set_fingerprint=tool_set,
-        policy_revision=DENY_ALL_POLICY_REVISION,
+        policy_revision=policy_revision,
     )
 
 

@@ -493,3 +493,489 @@ request provably stops being consumed mid-stream (ASGI-instrumented test).
 **Consequences.** No endpoint, role, or event-vocabulary changes. All transitions
 remain single-transaction with audit. Production composition is untouched.
 
+
+## ADR-046: M4.4 permit-gate execution architecture
+
+**Context.** M4.4 wires the execution authorization boundary: the point at
+which a human-approved write may actually reach the filesystem. The approved
+specification (spec 9.1 option C) fixes the shape — reservation before any
+I/O, a durable commit gate immediately before the rename — and this ADR
+records the implementation-level decisions that the spec leaves open.
+
+**The executor depends on a protocol, not storage.** ``ToolExecutor`` gains the
+keyword-only ``permits: PermitGate | None = None``. ``None`` denies every write
+with ``permit_unavailable`` after Cedar #1 — structurally, for every
+composition including tests, so "Cedar Allow alone writes" no longer exists
+anywhere (I2). ``PermitService`` is the only implementation; there is no
+auto-approving class under ``src/`` and production injects nothing.
+
+**Three Cedar evaluations, one revision.** Evaluation happens at the initial
+request, again on the redemption call, and in the pre-I/O ``authorize()``
+callback. The revision binding is composition-fixed: verified boot state now
+carries the revision of the policy engine the composition actually runs (see
+ADR-048), the intent binds it, the permit row repeats it, and the redemption
+path re-verifies it before any store mutation. A live evaluation disagreeing
+with the boot revision is a composition-level anomaly and maps to the closed
+``policy_error`` — consistent with the pre-existing pre-I/O drift check —
+rather than ``permit_unavailable``, because the failure is in the policy
+plane, not the permit plane. Within one consistent composition a mid-flight
+revision change can therefore never reach the filesystem.
+
+**The secret is popped before the reservation transaction and never restored.**
+Spec 5.3 makes the pop-then-reserve order mandatory: if reservation fails for
+any reason — including an injected audit failure that rolls the whole
+transaction back — the permit is dead even though its durable state still
+reads ``ISSUED``. This is deliberate: the alternative (restore on failure)
+reintroduces replay windows and retry ambiguity. The cost — a permit burned
+without any filesystem effect, requiring re-approval — is the documented and
+accepted at-most-once semantics of spec 9.4.
+
+**Timeout honesty.** Writes are never abandoned at the dispatcher while their
+outcome may still commit: the worker is allowed to finish and the client is
+answered only with the truthful outcome — which is ``execution_outcome_unknown``
+exactly when the outcome cannot be proven. Executor-raised ``execution_timeout``
+can only originate before the rename (no deadline check exists after it), so
+it always denotes a write that never committed and maps honestly. The
+commit-gate deadline refusal happens before its transaction begins, so a
+post-deadline rename is impossible by construction. The documented residual —
+a native syscall already in progress, e.g. the rename itself stalling — is
+unchanged and belongs to M4.5 reconciliation.
+
+## ADR-047: M4.3 latent secret-minting defect, found and fixed in M4.4
+
+**Context.** While bringing up the first end-to-end redemption, the M4.4
+implementation surfaced a latent defect in the M4.3 issuance path — one that
+M4.3's scope could not have caught because redemption did not yet exist.
+
+**Defect.** ``ApprovalService.approve`` generated a secret locally, computed
+the durable ``secret_hash`` from it, and committed the transaction — and then
+``SecretRegistry.issue`` generated a *second, different* secret and registered
+that. The registry bytes and the hashed bytes were never the same value, so
+every permit ever issued under that code was unredeemable: the redemption-time
+recomputation could never match. The defect was invisible in M4.3 because no
+redemption path existed to compare them; it is exactly the class of defect the
+M4.4 adversarial program exists to catch, and it was caught by the first
+real-flow smoke probe before any adversarial test ran.
+
+**Correction.** Exactly one secret exists per permit: minted once in
+``approve`` (a CSPRNG either way), hashed once into the durable row, and the
+*same bytes* handed to the registry, which now takes custody rather than
+minting. ``SecretRegistry.issue`` validates length/format and refuses
+duplicates; it no longer generates anything. The plaintext never leaves the
+issuance frame except into its one domain-separated hash, and the redemption
+path deletes its local copy in a ``finally`` whether verification succeeds or
+not.
+
+**Regression evidence.** ``test_regression_registry_secret_matches_durable_hash``
+recomputes the durable hash from the live registry bytes and fails under the
+old two-secret behavior every time; the CANARY adversarial tests additionally
+scan durable rows, audit payloads and database files for secret material.
+
+## ADR-048: Composition-fixed policy revision binding
+
+**Context.** M4.2/M4.3 boot state hardcoded the deny-all revision because
+production — the only composition then existing — is deny-all. M4.4 test
+compositions run real permitting Cedar engines, whose revisions are content
+digests of their bundles; the boot hardcode made every such composition
+internally inconsistent.
+
+**Decision.** ``verify_startup_integrity`` accepts a keyword-only
+``policy_revision`` defaulting to the deny-all revision. The composition binds
+the revision of the policy engine it actually fixes at startup, exactly as
+production binds deny-all. The default is never silently used by a permitting
+composition: every permit-enabled test composition passes its engine's real
+revision explicitly (``tests/permit_support.py`` and the ``gateway_case``
+fixture do this), and the fixture policy's constant revision is bound the same
+way.
+
+**Why not bind permits to evaluation-time revisions instead.** The approved
+M4.0 intent schema already carries ``policy_revision`` from trusted boot state;
+introducing a second, evaluation-sourced revision would create two sources of
+truth for one field. The composition-fixed model is the spec's intent: one
+composition, one policy engine, one revision, verified at startup and enforced
+at all three evaluation points. A revision change is a composition change —
+a new boot — and permits are boot-bound, so cross-revision redemption is
+impossible even before the revision check itself runs.
+
+**Tests.** REV group: a flipped evaluation revision mid-flight produces
+``policy_error`` and a FAILED permit with no filesystem effect; a mismatched
+revision at gate entry fails closed before any store work; restart sweep
+revocation covers the cross-boot case.
+
+## ADR-049: Spec 13.4 `FailureCode` deviation — four literals intentionally omitted (M4.4)
+
+**Status.** Documented M4.4 specification deviation, retained intentionally.
+Raised as condition (2) of the M4.4 independent audit.
+
+**Context.** Spec 13.4 lists twelve codes to add to `FailureCode` in M4.4. The
+implementation (`src/miku/workspace/errors.py`) adds eight of them —
+`approval_required`, `approval_queue_full`, `permit_unavailable`,
+`operation_in_progress`, `revoke_too_late`, `store_unavailable`,
+`audit_unavailable`, `execution_outcome_unknown` — and omits four:
+`permit_mismatch`, `revision_mismatch`, `tool_fingerprint_mismatch` and
+`workspace_instance_mismatch`. The same section imposes two further rules that
+constrain the list: public MCP responses must not distinguish "no permit" from
+"wrong secret" from "expired" beyond `permit_unavailable`, and codes are added
+"together with the executor wiring that can raise them, so the gateway never
+exposes an unused code". The four literals cannot satisfy both rules in the
+current design: each is either a forbidden public distinction or unreachable
+from the executor.
+
+**Two separate layers.** Internal classification and public response codes
+are separate concerns. Internally, the permit gate raises
+`PermitGateError(PermitFailure)` (`src/miku/authorization/permits.py`), whose
+closed enum includes the internal value `PermitFailure.REVISION_MISMATCH`
+(string `"revision_mismatch"`). The executor converts every `PermitFailure`
+to a public `FailureCode` only through `_PERMIT_FAILURE_MAP`
+(`src/miku/authorization/service.py`); the gateway (`GatewayDispatcher.execute`
+in `src/miku/gateway/server.py`) returns `WorkspaceError.code` verbatim, plus
+the approval UUID for `approval_required` only. No other path turns an
+internal permit reason into a response.
+
+**Actual behavior for each omitted literal.**
+
+- **`permit_mismatch` — collapsed into `permit_unavailable`.** In
+  `PermitService._redeem`, these cases all raise
+  `PermitFailure.PERMIT_UNAVAILABLE`, which maps to public
+  `permit_unavailable`: a missing registry entry, monotonic expiry, a
+  missing or non-`ISSUED` row, binding-digest mismatch, secret-hash mismatch,
+  intent-hash mismatch, and row revision/boot mismatch. A refused conditional
+  update in `repositories.reserve_permit` (`StoreFailure.PERMIT_UNAVAILABLE`)
+  maps to the same code. A distinct "mismatch" code would tell the caller
+  that a permit exists but differs — exactly the distinction spec 13.4
+  forbids. On the normal path it would also be unreachable: a changed request
+  produces a different `intent_hash`, so `decide_admission` never finds the
+  original permit and the caller gets a new `approval_required`, not a
+  mismatch (BIND group). Every one of these refusals is durably audited
+  with its exact closed reason (see "Refusal auditing" below); only the
+  public code is collapsed.
+- **`revision_mismatch` — internal only; public `policy_error`.**
+  `lookup_and_reserve` raises `PermitFailure.REVISION_MISMATCH` when the
+  Cedar #1 revision differs from the boot-fixed revision, and
+  `_PERMIT_FAILURE_MAP` maps it to `policy_error`. The pre-existing pre-I/O
+  `authorize()` callback in `ToolExecutor.execute` also raises `policy_error`
+  when Cedar #2 disagrees with Cedar #1. A revision mismatch found inside
+  `_redeem` (stored row revision ≠ evaluated revision) is a permit-binding
+  failure and returns `permit_unavailable`. On the control plane, A2 cancels a
+  stale approval with `CancelReason.POLICY_REVISION_CHANGED`. That is an
+  operator-facing approval outcome, not an MCP code. Rationale: within one
+  composition the revision is fixed at boot (ADR-048), so a live disagreement
+  means the policy plane is inconsistent, which is what `policy_error`
+  already means. A separate public code would reveal policy-revision churn
+  without letting the caller do anything different.
+- **`tool_fingerprint_mismatch` — no executor wiring; startup/A2 only.** Per
+  spec 11.3, the executor never compares a live fingerprint. It reads the
+  boot-verified fingerprints from `BootState`, and `build_intent` places them
+  in the intent. A fingerprint change therefore cannot reach the executor as
+  a comparison failure. At startup, `verify_startup_integrity`
+  (`src/miku/integrity/boot.py`) audits the mismatch
+  (`audit_tool_fingerprint_mismatch`) and raises
+  `IntegrityError(StoreFailure.TOOL_CONTRACT_MISMATCH)`, and no listener
+  starts, so no MCP response exists. At A2, `_pending_or_fail` cancels the
+  approval with `CancelReason.TOOL_FINGERPRINT_CHANGED`. A permit from another
+  boot's fingerprints cannot match the intent hash. Since the refusal-audit
+  remediation, `_redeem` also checks the permit row's stored
+  `tool_fingerprint`/`tool_set_fingerprint` columns against the
+  boot-derived intent as defense in depth against a tampered row. A
+  disagreement there is a permit-binding refusal: public
+  `permit_unavailable`, audit reason `fingerprint_mismatch`, not a new public
+  code. The public literal would still never be raised, and spec 13.4
+  forbids adding it unused.
+- **`workspace_instance_mismatch` — no executor wiring; startup/A2 only;
+  existing codes cover per-call cases.** At startup, a registry mismatch is
+  audited (`audit_workspace_mismatch`) and raises
+  `IntegrityError(StoreFailure.WORKSPACE_MISMATCH)`; serving never begins. At
+  A2, a stale instance cancels with `CancelReason.WORKSPACE_INSTANCE_CHANGED`.
+  The instance id comes from `BootState` into the intent. During a call, the
+  pre-existing checks still apply and still return their existing codes: a
+  request workspace id that differs from the executor's workspace returns
+  `workspace_mismatch`; a pinned-root identity change found by
+  `RestrictedWorkspace._execute` returns `unsafe_entry`. A tampered permit
+  row whose stored `workspace_instance_id` disagrees with the boot-derived
+  intent is refused in `_redeem` with public `permit_unavailable` and audit
+  reason `workspace_instance_mismatch`. The public literal would be
+  unreachable.
+
+**Decision.** Keep the eight implemented codes; do not add the four omitted
+literals. No public code distinguishes permit-redemption causes, and no unused
+runtime code is added only to match the specification table. Revisit this if
+a future milestone adds executor wiring that can raise one of these as an
+honest, non-leaking public outcome.
+
+**Refusal auditing (gap found after the independent audit; remediated in
+M4.4).** As first written, the verification failures in
+`PermitService._redeem` raised before any store write and recorded nothing.
+The only audited refusal was the P1 conditional-update miss, always with
+reason `no_active_permit`. The `PermitUnavailableReason` values were otherwise
+unused, and the `_PERMIT_FAILURE_MAP` docstring claimed more than the code
+did. The final implementation:
+
+- *Every refusal after the registry pop is audited before the denial.*
+  `PermitService._refuse` calls `repositories.refuse_redemption`: one
+  `BEGIN IMMEDIATE` transaction appending a `permit_unavailable` event
+  (actor `executor`, `permit_id`, redeeming `request_id`, payload = closed
+  reason only). Then it raises `PermitFailure.PERMIT_UNAVAILABLE`, public
+  `permit_unavailable`, unchanged.
+- *Reasons are the verified cause, checked in this order:* registry entry
+  absent → `secret_unavailable`; monotonic expiry → `expired`; row absent
+  or not `ISSUED` → `no_active_permit`; `boot_id` → `boot_mismatch`;
+  `binding_digest` → `binding_mismatch`; recomputed secret hash →
+  `secret_mismatch`; `intent_hash` → `intent_mismatch`; `policy_revision` →
+  `revision_mismatch`; `tool_fingerprint`/`tool_set_fingerprint` →
+  `fingerprint_mismatch`; `workspace_instance_id` →
+  `workspace_instance_mismatch`. Three values were added to the closed enum
+  because they are real, distinct categories: `secret_unavailable` (a missing
+  memory entry is not a verified wrong secret: replay, restart survivor and
+  forged row are indistinguishable), `binding_mismatch` (spec 6.5 binding
+  document, distinct from the 6.4 intent) and `workspace_instance_mismatch`.
+- *P1 misses are classified inside the P1 transaction.*
+  `reserve_permit` re-reads the row under the same write lock and reports
+  the predicate the update refused on (`no_active_permit`, `boot_mismatch`,
+  `expired`, `secret_mismatch`, `intent_mismatch`). If every predicate
+  matches on re-read, it records the generic `no_active_permit`; nothing more
+  specific is provable. The former `unavailable_reason` parameter, which
+  only ever took its default, is removed.
+- *Expiry is a real P2, never a contradiction.* The refusal transaction
+  first runs the shared `_expire_permit_tx`. If the permit is `ISSUED` and its
+  wall-clock deadline has passed, this records `ISSUED → EXPIRED`,
+  `permit_expired`, the transition row and the terminal content deletion in
+  the same commit as the refusal. If only the monotonic registry deadline has
+  passed, P2's precondition is false. The permit then stays `ISSUED` with its
+  secret burned, and a later sweep or admission check expires it. The same
+  helper now backs `expire_permit` and admission-time lazy expiry, with
+  equivalent statements (same writes, events and transition row).
+- *Audit failure is fail-closed.* If the refusal transaction cannot commit,
+  everything in it, including any P2 it began, rolls back. The request is
+  denied with `audit_unavailable` (spec 12.5), or `store_unavailable` for
+  other store failures. The popped secret stays consumed; nothing ever puts
+  an entry back into the registry.
+- *Admission-stage store failures are closed too.* `decide_admission` and
+  approval creation previously let a `StoreError` escape `lookup_and_reserve`
+  unmapped. The gateway then reported `filesystem_unavailable`, and direct
+  executor callers saw a raw store error. They now map to `audit_unavailable`
+  or `store_unavailable` through the same `_gate_store_error` helper.
+- *No new pre-pop failure point.* `_redeem` prepares path parts, attempt id
+  and staging name before the pop, so no unaudited failure can occur between
+  consuming the secret and the reservation.
+
+The two pre-admission refusals that this remediation initially left
+unaudited are now covered by ADR-051. They are the gate-entry revision check
+(`policy_revision_mismatch`) and `build_intent` failures
+(`request_rejected(stage=intent)`).
+
+Tests: `tests/security/test_permit_refusal_audit.py` (21 tests: one per
+reason, both P1-miss classifications, audit-failure injection with and
+without a P2, repeated and concurrent refusals, approval-flow and honest
+redemption controls). A source mutation that removes the refusal audit fails
+17 of them; one that collapses every reason to `no_active_permit` fails 15.
+`tests/storage/test_transitions.py::test_reserve_expired_permit_refused` now
+asserts the P2 result (`EXPIRED`, `permit_expired` then `permit_unavailable`,
+one transition row) instead of the former unchanged `ISSUED`.
+
+## ADR-050: Accepted residual — asynchronous-exception window after a successful rename (M4.4)
+
+**Status.** Accepted residual risk; not a proven impossibility. Raised as
+Finding 3 (Low) of the M4.4 independent audit. No filesystem code changed.
+
+**Scope.** In `RestrictedWorkspace._write_file`
+(`src/miku/workspace/sandbox.py`), the call to `_windows.rename_created` is
+inside the `try` block whose `except BaseException` handler calls
+`discard_created(created)`. After `NtSetInformationFile` returns
+`STATUS_SUCCESS`, the rename is done and `created` refers to the committed
+target. A few bytecode instructions still run before the `try` block exits:
+the `status != 0` comparison, the return from `rename_created`, and the jump
+past the handler. If an asynchronous exception arrives in exactly that window,
+the handler runs `discard_created`. That sets `FileDispositionInfo`
+delete-on-close on the **committed target**. The target is removed when the
+handle closes, and for a replacing write the previous content is already gone.
+A `BaseException` is not caught by the executor's `except Exception` paths, so
+no finalization runs: the attempt stays `REDEEMING/COMMIT_ISSUED`, and neither
+name carries the recorded identity. That is the spec 9.3 / P8 `INDETERMINATE`
+class, which M4.5 reconciliation handles. It is never retried automatically.
+
+**Why it is considered low risk under the current threat model.**
+- The only sources of such an exception are asynchronous: signal-driven
+  `KeyboardInterrupt`, or `PyThreadState_SetAsyncExc` from trusted in-process
+  code. CPython runs signal handlers only in the main thread, and gateway
+  writes run on an anyio worker thread, so `KeyboardInterrupt` cannot be
+  delivered there. Injection by in-process code is already inside the trust
+  boundary (AGENTS.md invariant 11).
+- The window is a fixed handful of bytecodes. Neither the MCP client nor the
+  model can influence it.
+- Ordinary exceptions cannot arise there: after the status check,
+  `rename_created` performs no further fallible Python operations.
+- The structure predates M4.4. M4.4 adds the commit gate *before* this window
+  and post-rename verification *after* it; it does not widen the window.
+
+**Not claimed.** Not that the window is unreachable. A main-thread caller
+(for example a direct, non-gateway use of the executor) can receive
+`KeyboardInterrupt` there, and a process kill at any point is already covered
+by spec 9.3. A minimal future fix keeps the native rename's success outside
+the discard scope (for example, a "renamed" flag set right after the status
+check and tested in the handler). That fix changes tripwire-protected
+filesystem code and needs its own reviewed change.
+
+## ADR-051: Executor-path audit events — receipt, rejection, policy decisions, revision mismatch (M4.4)
+
+**Status.** Implemented and tested in M4.4, before checkpointing. Closes the
+two coverage gaps ADR-049 left open.
+
+**Context.** Spec 12.2 lists `request_received`, `request_rejected`,
+`policy_decided` (effect, reason, revision, phase `initial|redeem|pre_io`) and
+`policy_revision_mismatch`. Spec 12.8 requires every 12.2 event on the paths
+that exist. Spec 13.3 places the executor events in permit-capable
+compositions. None of the four had a payload model, so none could be appended.
+
+**Payload models** (`src/miku/audit/chain.py`, frozen `StrictModel`s, closed
+enums, registered in `PAYLOAD_MODELS`):
+
+- `RequestReceivedPayload`: `tool` (`list_files|read_file|write_file`),
+  `gateway_id`, `agent_id`, `session_id`, `workspace_id` (validated
+  `Identifier`s from the gateway-built trusted context).
+- `RequestRejectedPayload`: `stage` (`RequestRejectStage`: `request`,
+  `validation`, `intent`) and `code` (`RequestRejectCode`, the closed
+  `FailureCode` subset `invalid_request`, `invalid_path`, `invalid_content`,
+  `limit_exceeded`, `workspace_mismatch`, `execution_timeout`).
+- `PolicyDecidedPayload`: `phase` (`PolicyPhase`), `effect`, `reason`
+  (the engine's own closed `DecisionEffect`/`DecisionReason`) and
+  `policy_revision`, plus `intent_hash` (`Digest`) and `resource`
+  (`IntentResource`) on initial read/list decisions with a constructed
+  intent. Absent fields are omitted rather than serialized as null.
+- `PolicyRevisionMismatchPayload`: `phase`, `reason`
+  (`RevisionMismatchReason`: `boot_revision_mismatch`,
+  `evaluation_revision_drift`), `expected_revision`, `observed_revision`.
+
+The request id, permit id and boot id travel in the event's own columns, never
+duplicated in payloads. **No nulls:** the audit hash format (`miku-audit/1`
+over MJ1, spec 12.3) admits no `null`. Deny-all and fail-closed engine errors
+return decisions *without* a revision, so `policy_revision` takes either a real
+`sha256:<64 hex>` revision or the closed marker `"absent"`, which can never be
+mistaken for one. Rejections before revalidation omit the request-id column
+instead of inventing one. `RequestRejectedPayload` deliberately carries no
+tool: when a request id exists, its `request_received` event names the tool.
+
+**Exact emission conditions** (`ToolExecutor.execute`, `PermitService`):
+
+1. Invalid deadline argument, deadline already spent, or a request that
+   fails revalidation → `request_rejected(stage=request)` with no request id
+   and no receipt, because no validated request exists.
+2. Revalidation succeeds → `request_received`.
+3. Workspace mismatch, path, content encoding, size or deadline failure
+   before Cedar → `request_rejected(stage=validation, code)`. Cedar never
+   ran, so no `policy_decided` is written.
+4. Request-entry evaluation returns a decision:
+   - a write Deny or any read/list decision → `policy_decided(initial)`.
+     Reads/listings bind the boot intent as described below;
+   - a write Allow → the permit gate records it exactly once. At gate entry
+     with a revision ≠ the boot revision, one transaction holds
+     `policy_decided(initial)` + `policy_revision_mismatch(initial,
+     boot_revision_mismatch)`; public code unchanged: `policy_error`. On an
+     intent-construction failure, one transaction holds
+     `policy_decided(initial)` + `request_rejected(stage=intent,
+     invalid_request)`; public `invalid_request`. Otherwise
+     `decide_admission` appends it **in the admission transaction**, with
+     phase `redeem` exactly when that transaction decides to redeem an issued
+     permit and `initial` otherwise. If the deadline expires between Cedar
+     and the gate, the executor records it as `initial` (the call did not
+     redeem).
+   - An engine *failure* returns no decision and records none (public
+     `policy_error`).
+5. Pre-I/O `authorize()` evaluation returns a decision → `policy_decided(pre_io)`,
+   with `permit_id` for a reserved write. If its revision differs from the
+   request-entry revision → `policy_revision_mismatch(pre_io,
+   evaluation_revision_drift)`, then public `policy_error` as before.
+
+The permit-row revision comparison inside `_redeem` stays a permit-binding
+refusal, audited once as `permit_unavailable(revision_mismatch)` (ADR-049). It
+is not duplicated as a policy event.
+
+**Transactions.** Events with no state change are appended through
+event-specific repository functions (`audit_request_received`,
+`audit_request_rejected`, `audit_policy_decided`,
+`audit_policy_revision_mismatch`, `audit_intent_rejected`). Each runs one
+`BEGIN IMMEDIATE`; there is no generic event or payload setter, and each
+function rejects any other payload type. The two-event refusals (decision plus
+mismatch, decision plus intent rejection) share one transaction. The redeem
+/initial entry decision shares the admission transaction, so the phase and the
+decision cannot diverge. `audit_policy_decided` refuses `redeem`.
+
+**Failure behavior** (spec 12.5, fail closed):
+
+- **Receipt fails:** `audit_unavailable`; Cedar and the workspace are never
+  reached.
+- **Rejection fails:** `audit_unavailable` replaces the validation code.
+- **Initial decision fails:** `audit_unavailable` before any workspace call.
+- **Redeem-phase decision fails:** the whole admission rolls back, including
+  lazy expiry. This happens *before* the registry pop, so the permit stays
+  `ISSUED` and its secret is untouched.
+- **Pre-I/O decision or drift append fails:** stop before staging and return
+  `audit_unavailable`. The failed append transaction rolls back; an earlier
+  committed decision is not undone by a later drift append failure. Classify
+  Deny or revision drift **before** appending. Independent P7 then records
+  `FAILED` / `DONE` with `policy_error` on the attempt and `execution_failed`
+  event. An otherwise valid Allow whose audit fails still records
+  `store_unavailable`. If P7 also fails to commit, no terminal event or
+  outcome is claimed: absent concurrent revocation, `REDEEMING` / `RESERVED`
+  remains. The original audit failure stays public; the secret stays consumed.
+- **Gate-entry mismatch fails:** neither the decision nor the mismatch survives.
+
+Non-audit store failures map to `store_unavailable`. Public mappings for every
+non-failure path are unchanged, and none became more revealing.
+
+**Composition scope.** The events go through the injected `PermitGate`, so
+every permit-capable composition audits. Production (`server_cli`: no gate,
+deny-all) is byte-unchanged and emits no executor events. Requests that fail
+`ToolRequest` construction inside `GatewayDispatcher` never reach the
+executor and are not audited, matching the existing spec 12.8 M6 item for
+transport-level failures. `invalid_content` is in the closed code set, but
+the strict request model already rejects unencodable strings before the
+executor, so that executor branch is defensive.
+
+**Read/list binding (spec 6.4, 13.3).** Use `build_intent(request, boot)`
+and its `digest` (`H("miku-intent/1", MJ1(document))`). Bind trusted gateway,
+agent, session, workspace ID and instance, tool server, tool/action, tool and
+tool-set fingerprints, boot policy revision, canonical arguments and resource.
+Files and directories bind exact path and `path_key`; root binds argument
+`.` and only `kind=workspace` in the resource. The request ID correlates the
+receipt, initial decision and any pre-I/O decision but is not hashed.
+The initial decision records `intent.digest` and `intent.resource` from
+the same `build_intent` result, not raw arguments. This identifies the
+requested target without reconstructing it from a digest. It does not prove
+that access succeeded. The strict, frozen `IntentResource` union uses `kind`
+to select `IntentFileResource`, `IntentDirectoryResource` (both validate
+canonical spelling and the derived `path_key`) or `IntentWorkspaceResource`
+(kind only). The resource requires an initial decision and a digest. Never
+record unvalidated paths, read bytes, returned entry names, credentials,
+tokens, permit secrets, secret hashes or native error messages.
+The decision revision remains the engine's own, even on Deny. An Allow at
+a different boot revision records the decision and mismatch atomically and
+fails with `policy_error`. Construction failure records the decision without
+either field and `request_rejected(intent, invalid_request)` atomically. Neither
+failure enters the workspace. No read/list enters permit admission.
+
+**Compatibility and review.** Legacy decisions with or without `intent_hash`
+round-trip byte-for-byte without `resource`. No rewrite or migration is
+needed. Receipt, pre-I/O and write events are unchanged. The eight-file
+source tripwire now includes `audit/chain.py` to flag changes to the event
+vocabulary, payload contracts, redaction, serialization and verification.
+
+**Tests.** `tests/security/test_executor_audit.py`: 47 cases, including
+mixed legacy/new chains, distinct requested resources, invalid resource shapes,
+terminal rollback, exact read/list MJ1 and digest, identity and boot changes,
+redaction, and failed decision appends. Original 24-case mutation evidence:
+
+| Source mutation | Tests failing |
+|---|---|
+| Receipt removed | 15 |
+| Rejection unaudited | 8 |
+| Pre-I/O phase mislabeled | 4 |
+| Redeem phase never assigned | 2 |
+| Gate-entry mismatch audit skipped | 2 |
+
+Three existing audit-failure tests now inject at their own target event, not
+by breaking every append. A global break now fails at the earlier receipt
+event and would never reach the code under test. Retargeted:
+`test_audit_failure_in_reservation_rolls_back_everything` (`permit_reserved`)
+and the two refusal-audit-failure tests (`permit_unavailable`, and every
+append after the pop). Their assertions are unchanged or stricter: they now
+also prove that only the call's receipt and redeem decision exist.
