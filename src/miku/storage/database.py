@@ -50,6 +50,8 @@ class MigrationSpec(NamedTuple):
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(1, "0001_initial.sql"),
     MigrationSpec(2, "0002_control_read_events.sql", fk_disabled_rebuild=True),
+    MigrationSpec(3, "0003_cleanup_staging_identity.sql"),
+    MigrationSpec(4, "0004_strengthen_cleanup_identity.sql"),
 )
 
 # Every trigger the migration must create. Startup verification requires their
@@ -70,6 +72,10 @@ REQUIRED_TRIGGERS: frozenset[str] = frozenset(
         "approvals_binding_immutable",
         "attempts_identity_immutable",
         "attempts_file_id_write_once",
+        "attempts_cleanup_id_initial",
+        "attempts_cleanup_id_write_once",
+        "attempts_cleanup_id_unfinished_only",
+        "attempts_cleanup_id_matches_commit_gate",
         "audit_no_update",
         "audit_no_delete",
         "audit_contiguous",
@@ -274,6 +280,79 @@ class _MigrationBatchFailed(Exception):
     """Internal control-flow sentinel: FK validation failed inside the batch."""
 
 
+class _AuditIdentityChanged(Exception):
+    """Internal sentinel: the audit chain's identity is not the expected one."""
+
+
+AUDIT_CHECKPOINT_KEY = "migration_audit_identity"
+"""``store_meta`` key of the durable migration-integrity checkpoint (RA-1).
+
+Written in the same transaction as a migration batch, holding the audit-chain
+identity that the migrated store must still have. It is removed only after the
+committed store has been re-verified against it. While present, every startup
+must prove the chain still has exactly this identity, so a failed or interrupted
+post-migration verification can never be forgotten by a later start.
+"""
+
+AuditIdentity = tuple[int, str | None]
+
+
+def _chain_identity(result: audit_chain.ChainVerification) -> AuditIdentity:
+    """The audit-chain identity: verified event count and head event hash."""
+    return (result.events, result.head_hash)
+
+
+def _encode_identity(identity: AuditIdentity) -> str:
+    return f"{identity[0]}:{identity[1] or ''}"
+
+
+def _read_audit_checkpoint(conn: sqlite3.Connection) -> AuditIdentity | None:
+    """A pending checkpoint, or ``None``. A malformed value fails closed."""
+    row = conn.execute(
+        "SELECT value FROM store_meta WHERE key = ?", (AUDIT_CHECKPOINT_KEY,)
+    ).fetchone()
+    if row is None:
+        return None
+    events_text, separator, head = str(row[0]).partition(":")
+    if not separator or not events_text.isdigit() or str(int(events_text)) != events_text:
+        raise _AuditIdentityChanged()
+    if head and not head.startswith("sha256:"):
+        raise _AuditIdentityChanged()
+    return (int(events_text), head or None)
+
+
+def _current_identity(conn: sqlite3.Connection) -> AuditIdentity:
+    """Cheap identity of the chain as seen by ``conn`` (count and newest hash).
+
+    Used only to bind a write transaction to an identity already established by
+    full ``verify_chain``; it is never a substitute for full verification.
+    """
+    count = int(conn.execute("SELECT count(*) FROM audit_events").fetchone()[0])
+    row = conn.execute("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
+    return (count, str(row[0]) if row is not None else None)
+
+
+def _clear_audit_checkpoint(db_path: Path, identity: AuditIdentity) -> None:
+    """Finalize a verified migration: remove exactly the expected checkpoint."""
+    conn = _connect(db_path, read_only=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = conn.execute(
+                "DELETE FROM store_meta WHERE key = ? AND value = ?",
+                (AUDIT_CHECKPOINT_KEY, _encode_identity(identity)),
+            )
+            if cursor.rowcount != 1:
+                raise _AuditIdentityChanged()
+            conn.execute("COMMIT")
+        except BaseException:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
 def _apply_migration(conn: sqlite3.Connection, version: int, name: str, now_ms: int) -> None:
     """Apply one migration script inside the caller's transaction."""
     script = _migration_script(name).decode("utf-8", errors="strict")
@@ -435,8 +514,16 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
     single-instance lock, then — for an existing database — read-only quick_check,
     migration verification, foreign-key check and full chain verification before
     any write connection is opened. Missing later migrations apply in one
-    transaction only after those checks pass. A fresh database initializes inside
-    one transaction. No listener may start before this returns.
+    transaction only after those checks pass. Audit-chain identity (event count and
+    head hash) is preserved across migrations (RA-1): inside the migration
+    transaction the full chain is verified again and must have exactly the
+    pre-migration identity before COMMIT, and a durable checkpoint recording that
+    identity commits with the batch. After commit the chain is verified once more,
+    read-only, against the same identity, and only then is the checkpoint
+    removed. A checkpoint left by a failed or interrupted start keeps every later
+    start fail-closed until the chain is proven to still have that identity. A
+    fresh database initializes inside one transaction. No listener may start
+    before this returns.
     """
     if clock is None:
         clock = lambda: int(time.time() * 1000)  # noqa: E731
@@ -452,12 +539,20 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
             code: StoreFailure | None = None
             detail: audit_chain.ChainVerificationError | None = None
             store_detail: StoreErrorDetail | None = None
+            expected: AuditIdentity | None = None
+            checkpoint: AuditIdentity | None = None
             try:
                 ro = _connect(db_path, read_only=True)
                 try:
                     if _has_user_schema(ro):
                         applied = _verify_quick_and_migrations(ro)
-                        audit_chain.verify_chain(ro)
+                        expected = _chain_identity(audit_chain.verify_chain(ro))
+                        # An earlier start committed a migration batch but never
+                        # finished verifying it: the chain must still have the
+                        # identity recorded with that batch.
+                        checkpoint = _read_audit_checkpoint(ro)
+                        if checkpoint is not None and checkpoint != expected:
+                            raise _AuditIdentityChanged()
                     else:
                         # A rolled-back first initialization left no state to preserve.
                         applied = []
@@ -466,6 +561,9 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                     ro.close()
             except audit_chain.ChainVerificationError as error:
                 code, detail = StoreFailure.AUDIT_CHAIN_INVALID, error
+            except _AuditIdentityChanged:
+                code = StoreFailure.AUDIT_CHAIN_INVALID
+                store_detail = StoreErrorDetail.MIGRATION_AUDIT_IDENTITY_CHANGED
             except StoreError as error:
                 code = error.code
                 store_detail = error.detail
@@ -490,6 +588,18 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                         # restored on this connection immediately after it.
                         conn.execute("PRAGMA foreign_keys=OFF")
                     conn.execute("BEGIN IMMEDIATE")
+                    if expected is not None:
+                        # Bind this write transaction to the identity the full
+                        # read-only verification established, and record it
+                        # durably in the same batch (RA-1 checkpoint).
+                        if _current_identity(conn) != expected:
+                            raise _AuditIdentityChanged()
+                        conn.execute(
+                            "INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, ?)",
+                            (AUDIT_CHECKPOINT_KEY, _encode_identity(expected)),
+                        )
+                        if _read_audit_checkpoint(conn) != expected:
+                            raise _AuditIdentityChanged()
                     for migration in missing:
                         _apply_migration(conn, migration.version, migration.name, now)
                         if migration.fk_disabled_rebuild:
@@ -497,13 +607,30 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                             if violations:
                                 migration_detail = StoreErrorDetail.MIGRATION_FK_VIOLATION
                                 raise _MigrationBatchFailed()
+                    # Full verification of the migrated chain before COMMIT, on
+                    # this transaction's own view. A migration that alters,
+                    # inserts, removes or truncates audit history never commits.
+                    migrated = _chain_identity(audit_chain.verify_chain(conn))
+                    if expected is None or migrated != expected:
+                        raise _AuditIdentityChanged()
                     conn.execute("COMMIT")
-                except BaseException:
+                except BaseException as error:
                     with suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
                     with suppress(sqlite3.Error):
                         conn.execute("PRAGMA foreign_keys=ON")
                     conn.close()
+                    if isinstance(error, audit_chain.ChainVerificationError):
+                        _report_integrity_failure(StoreFailure.AUDIT_CHAIN_INVALID, error)
+                        raise StoreError(StoreFailure.AUDIT_CHAIN_INVALID) from None
+                    if isinstance(error, _AuditIdentityChanged):
+                        identity_detail = StoreErrorDetail.MIGRATION_AUDIT_IDENTITY_CHANGED
+                        _report_integrity_failure(
+                            StoreFailure.AUDIT_CHAIN_INVALID, None, identity_detail
+                        )
+                        raise StoreError(
+                            StoreFailure.AUDIT_CHAIN_INVALID, identity_detail
+                        ) from None
                     _report_integrity_failure(
                         StoreFailure.STORE_SCHEMA_MISMATCH, None, migration_detail
                     )
@@ -511,16 +638,46 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                 with suppress(sqlite3.Error):
                     conn.execute("PRAGMA foreign_keys=ON")
                 conn.close()
-            # Post-migration schema-object verification is read-only again.
+            # Post-migration verification is read-only again. When migrations were
+            # applied, the committed result is a different database: a migration may
+            # rebuild audit_events (0002 does), so the full chain is verified again
+            # before the store is returned and before any boot row, recovery write or
+            # listener can exist (spec 14.1/14.2, I14). The pre-migration verification
+            # above stays: nothing is ever written to a store whose chain failed.
             try:
                 ro = _connect(db_path, read_only=True)
                 try:
+                    if missing:
+                        committed = _chain_identity(audit_chain.verify_chain(ro))
+                        if committed != expected:
+                            raise _AuditIdentityChanged()
                     _verify_schema_objects(ro)
                 finally:
                     ro.close()
+            except audit_chain.ChainVerificationError as error:
+                _report_integrity_failure(StoreFailure.AUDIT_CHAIN_INVALID, error)
+                raise StoreError(StoreFailure.AUDIT_CHAIN_INVALID) from None
+            except _AuditIdentityChanged:
+                identity_detail = StoreErrorDetail.MIGRATION_AUDIT_IDENTITY_CHANGED
+                _report_integrity_failure(StoreFailure.AUDIT_CHAIN_INVALID, None, identity_detail)
+                raise StoreError(StoreFailure.AUDIT_CHAIN_INVALID, identity_detail) from None
             except sqlite3.Error:
                 _report_integrity_failure(StoreFailure.STORE_CORRUPT, None)
                 raise StoreError(StoreFailure.STORE_CORRUPT) from None
+            # The committed store has been proven to carry the expected identity;
+            # only now is the durable checkpoint (written with this batch or left
+            # by an interrupted earlier start) finalized.
+            if expected is not None and (missing or checkpoint is not None):
+                try:
+                    _clear_audit_checkpoint(db_path, expected)
+                except _AuditIdentityChanged:
+                    identity_detail = StoreErrorDetail.MIGRATION_AUDIT_IDENTITY_CHANGED
+                    _report_integrity_failure(
+                        StoreFailure.AUDIT_CHAIN_INVALID, None, identity_detail
+                    )
+                    raise StoreError(StoreFailure.AUDIT_CHAIN_INVALID, identity_detail) from None
+                except sqlite3.Error:
+                    raise StoreError(StoreFailure.STORE_UNAVAILABLE) from None
         if initialize:
             conn = _connect(db_path, read_only=False)
             try:

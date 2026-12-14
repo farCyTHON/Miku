@@ -132,7 +132,7 @@ def test_enforced_contract_contents(real_tools):
     schema = enforced["argument_model_schema"]
     assert "kadditional_properties" in schema
     assert contract["v"] == "miku-tool/1"
-    assert contract["implementation"] == {"id": "miku-filesystem", "version": 1}
+    assert contract["implementation"] == {"id": "miku-filesystem", "version": 2}
     # whole document serializes through real MJ1 with nulls allowed
     canonical.canonical_mj1(contract, allow_null=True)
 
@@ -286,7 +286,7 @@ def test_mutation_server_version_changes_fingerprint(real_tools):
 
 def test_mutation_implementation_version_changes_fingerprint(real_tools):
     base = _contract_for(real_tools, "write_file")
-    changed = _mutated(base, ("implementation", "version"), 2)
+    changed = _mutated(base, ("implementation", "version"), 3)
     assert fingerprint_contract(changed) != fingerprint_contract(base)
 
 

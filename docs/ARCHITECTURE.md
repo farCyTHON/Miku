@@ -1,5 +1,35 @@
 # Architecture
 
+## Implementation status - Milestone 4.5 (startup recovery)
+
+Production composition is unchanged: `server_cli.py` still constructs
+`ToolExecutor(workspace)` with deny-all policy behavior and no `PermitGate` or Cedar
+selection. Startup now performs recovery after the verified store, workspace-instance
+and tool-fingerprint checks and before uvicorn can accept a connection. Recovery uses
+only pinned-root, handle-relative workspace operations. It revokes prior-boot issued
+permits, cancels prior-boot pending approvals, reconciles interrupted attempts as
+`COMMITTED`, `FAILED` or terminal `INDETERMINATE` from durable phase plus NTFS file
+identity, audits unknown staging-like files without deleting them, and fails startup
+closed if recovery cannot complete honestly. It never writes file content, never
+renames and never re-executes the protected operation. Details are in ADR-052 and
+`MILESTONE_4_5.md`.
+
+Audit remediation (M4.5-001/002 and RA-1/2/3, pending independent review):
+`open_store` verifies the audit chain read-only before any migration write and
+binds its identity (event count and head hash) into the migration transaction; the
+migrated chain must reproduce that identity inside the transaction before COMMIT and
+again read-only after COMMIT, and a durable `store_meta` checkpoint keeps later
+starts fail-closed until that identity is proven, so workspace verification, boot
+creation, recovery and the listener only ever follow a verified, unshortened
+post-migration chain. Recovery staging deletion is write-ahead: a durable
+`staging_deletion_intended` annotation (binding the verified identity to the
+attempt's dedicated write-once `cleanup_staging_file_id`; `staging_file_id` stays
+the commit-gate identity) commits before the delete-by-handle, and `staging_orphan_deleted` commits with the
+attempt outcome only after the delete was observed to succeed. A later recovery
+reconciles an unresolved intent as deleted-now, `staging_deletion_unconfirmed`
+(absent; not attributed) or `staging_deletion_unresolved` (different or
+uninspectable object; never deleted).
+
 ## Implementation status - Milestone 3.3 (pre-Milestone 4 hardening)
 
 No component boundary changed. `ToolExecutor` is still the only execution path and

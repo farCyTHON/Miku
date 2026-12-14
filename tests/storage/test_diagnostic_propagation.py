@@ -84,7 +84,7 @@ def test_migration_execution_failure_detail_preserved(tmp_path, monkeypatch):
     original_script = dbmod._migration_script
 
     def fake_script(name: str) -> bytes:
-        if name == "0003_broken.sql":
+        if name == "0005_broken.sql":
             return b"CREATE TABLE z1 (x);\nINVALID SQL;\n"
         return original_script(name)
 
@@ -94,7 +94,7 @@ def test_migration_execution_failure_detail_preserved(tmp_path, monkeypatch):
         return hashlib.sha256(fake_script(name)).hexdigest()
 
     original = dbmod.MIGRATIONS
-    monkeypatch.setattr(dbmod, "MIGRATIONS", original + (MigrationSpec(3, "0003_broken.sql"),))
+    monkeypatch.setattr(dbmod, "MIGRATIONS", original + (MigrationSpec(5, "0005_broken.sql"),))
     monkeypatch.setattr(dbmod, "_migration_script", fake_script)
     monkeypatch.setattr(dbmod, "_script_hash", fake_hash)
     with pytest.raises(StoreError) as caught:
@@ -114,7 +114,7 @@ def test_migration_fk_violation_detail_preserved(tmp_path, monkeypatch):
     )
 
     def fake_script(name: str) -> bytes:
-        if name == "0003_evil.sql":
+        if name == "0005_evil.sql":
             return evil
         return original_script(name)
 
@@ -127,7 +127,7 @@ def test_migration_fk_violation_detail_preserved(tmp_path, monkeypatch):
     monkeypatch.setattr(
         dbmod,
         "MIGRATIONS",
-        original + (MigrationSpec(3, "0003_evil.sql", fk_disabled_rebuild=True),),
+        original + (MigrationSpec(5, "0005_evil.sql", fk_disabled_rebuild=True),),
     )
     monkeypatch.setattr(dbmod, "_migration_script", fake_script)
     monkeypatch.setattr(dbmod, "_script_hash", fake_hash)

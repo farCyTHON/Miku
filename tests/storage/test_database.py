@@ -128,7 +128,7 @@ def test_unknown_higher_version_refused(tmp_path):
     conn = sqlite3.connect(tmp_path / "state" / "miku.sqlite3")
     conn.execute(
         "INSERT INTO schema_migrations (version, name, script_sha256, applied_at)"
-        " VALUES (3, '9999_future', 'x', 1)"
+        " VALUES (5, '9999_future', 'x', 1)"
     )
     conn.commit()
     conn.close()
@@ -149,7 +149,7 @@ def test_failed_migration_leaves_no_partial_schema(tmp_path):
     original_hash = dbmod._script_hash
 
     def fake_script(name: str) -> bytes:
-        if name == "0003_broken.sql":
+        if name == "0005_broken.sql":
             return b"INSERT INTO store_meta (key, value) VALUES ('v2', 'x'); THIS IS NOT SQL;"
         return original_script(name)
 
@@ -158,7 +158,7 @@ def test_failed_migration_leaves_no_partial_schema(tmp_path):
 
         return hashlib.sha256(fake_script(name)).hexdigest()
 
-    dbmod.MIGRATIONS = original + (dbmod.MigrationSpec(3, "0003_broken.sql"),)
+    dbmod.MIGRATIONS = original + (dbmod.MigrationSpec(5, "0005_broken.sql"),)
     dbmod._migration_script = fake_script
     dbmod._script_hash = fake_hash
     try:
@@ -173,7 +173,7 @@ def test_failed_migration_leaves_no_partial_schema(tmp_path):
     versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations")]
     meta_keys = [r[0] for r in conn.execute("SELECT key FROM store_meta")]
     conn.close()
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3, 4]
     assert "v2" not in meta_keys
 
 

@@ -18,6 +18,8 @@ from miku.audit.chain import (
     ApprovalCancelledPayload,
     ApprovalQueueFullPayload,
     ApprovalRejectedPayload,
+    AttemptAnnotatedPayload,
+    AttemptAnnotationReason,
     AuditEventType,
     AuditPayload,
     BootStartedPayload,
@@ -33,9 +35,13 @@ from miku.audit.chain import (
     PolicyPhase,
     PolicyRevisionMismatchPayload,
     QueueScope,
+    RecoveryCompletedPayload,
+    RecoveryStartedPayload,
     RejectReason,
     RequestReceivedPayload,
     RequestRejectedPayload,
+    StagingOrphanDeletedPayload,
+    StagingOrphanFoundPayload,
     ToolFingerprintMismatchPayload,
     ToolFingerprintsVerifiedPayload,
     WorkspaceInstanceMismatchPayload,
@@ -154,6 +160,619 @@ def register_boot(store: StateStore, record: BootRecord) -> None:
             )
     except BaseException as error:
         raise _store_error(error) from None
+
+
+@dataclass(frozen=True)
+class BootRow:
+    """Durable boot lifecycle metadata used by startup recovery."""
+
+    boot_id: str
+    started_at: int
+    ended_at: int | None
+
+
+@dataclass(frozen=True)
+class RecoveryAttemptRow:
+    """The durable evidence needed to reconcile one unfinished attempt."""
+
+    attempt_id: str
+    permit_id: str
+    boot_id: str
+    phase: AttemptPhase
+    parent_path: str
+    target_name: str
+    staging_name: str
+    staging_file_id: str | None
+    """Commit-gate identity F (spec P5); never written by recovery."""
+    cleanup_staging_file_id: str | None = None
+    """Identity bound by a recovery deletion intent (RA-2); NULL without an intent."""
+
+
+def list_boots(store: StateStore) -> tuple[BootRow, ...]:
+    """Read all boot rows in stable startup order."""
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT boot_id, started_at, ended_at FROM boots ORDER BY started_at, boot_id"
+        ).fetchall()
+        return tuple(
+            BootRow(
+                boot_id=str(row[0]),
+                started_at=int(row[1]),
+                ended_at=int(row[2]) if row[2] is not None else None,
+            )
+            for row in rows
+        )
+    except sqlite3.Error as error:
+        raise _store_error(error) from None
+    finally:
+        conn.close()
+
+
+def close_boot(store: StateStore, *, boot_id: str) -> bool:
+    """Mark one live boot cleanly stopped and audit that fact atomically.
+
+    Returns False when the boot was already closed; repeated shutdown cleanup is
+    therefore idempotent and never duplicates a terminal lifecycle event.
+    """
+    boot_id = _uuid(boot_id)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT ended_at FROM boots WHERE boot_id = ?", (boot_id,)
+            ).fetchone()
+            if row is None:
+                raise StoreError(StoreFailure.INVALID_INPUT)
+            if row[0] is not None:
+                return False
+            cursor = conn.execute(
+                "UPDATE boots SET ended_at = ? WHERE boot_id = ? AND ended_at IS NULL",
+                (now, boot_id),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED)
+            append_event(
+                conn,
+                at=now,
+                boot_id=boot_id,
+                event_type=AuditEventType.BOOT_STOPPED,
+                actor_kind=ActorKind.SYSTEM,
+                payload=EmptyPayload(),
+            )
+        return True
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def audit_recovery_started(store: StateStore, *, boot_id: str, prior_boot_id: str) -> None:
+    """Append recovery-started evidence for one unclean prior boot."""
+    boot_id, prior_boot_id = _uuid(boot_id), _uuid(prior_boot_id)
+    try:
+        with store.write_tx() as conn:
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=boot_id,
+                event_type=AuditEventType.RECOVERY_STARTED,
+                actor_kind=ActorKind.RECOVERY,
+                payload=RecoveryStartedPayload(prior_boot_id=prior_boot_id),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def audit_recovery_completed(store: StateStore, *, boot_id: str, prior_boot_id: str) -> None:
+    """Append the durable completion marker for one reconciled prior boot."""
+    boot_id, prior_boot_id = _uuid(boot_id), _uuid(prior_boot_id)
+    try:
+        with store.write_tx() as conn:
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=boot_id,
+                event_type=AuditEventType.RECOVERY_COMPLETED,
+                actor_kind=ActorKind.RECOVERY,
+                payload=RecoveryCompletedPayload(prior_boot_id=prior_boot_id),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def recovered_boot_ids(store: StateStore) -> frozenset[str]:
+    """Prior boot IDs with a durable recovery-completed marker."""
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT payload_mj1 FROM audit_events WHERE event_type = 'recovery_completed'"
+        ).fetchall()
+    except sqlite3.Error as error:
+        conn.close()
+        raise _store_error(error) from None
+    conn.close()
+    result: set[str] = set()
+    try:
+        for row in rows:
+            parsed = canonical.parse_mj1(bytes(row[0]))
+            payload = RecoveryCompletedPayload.model_validate(parsed)
+            result.add(str(_UUID.validate_python(payload.prior_boot_id)))
+        return frozenset(result)
+    except (canonical.CanonicalError, ValidationError, TypeError):
+        raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED) from None
+
+
+def list_unfinished_recovery_attempts(
+    store: StateStore, *, current_boot_id: str
+) -> tuple[RecoveryAttemptRow, ...]:
+    """Every non-current REDEEMING attempt, oldest first, for independent recovery."""
+    current_boot_id = _uuid(current_boot_id)
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT a.attempt_id, a.permit_id, p.boot_id, a.phase, a.parent_path,"
+            " a.target_name, a.staging_name, a.staging_file_id, a.cleanup_staging_file_id"
+            " FROM execution_attempts a JOIN permits p ON p.permit_id = a.permit_id"
+            " WHERE p.state = 'REDEEMING' AND a.phase != 'DONE' AND p.boot_id != ?"
+            " ORDER BY a.started_at, a.attempt_id",
+            (current_boot_id,),
+        ).fetchall()
+        return tuple(
+            RecoveryAttemptRow(
+                attempt_id=str(row[0]),
+                permit_id=str(row[1]),
+                boot_id=str(row[2]),
+                phase=AttemptPhase(str(row[3])),
+                parent_path=str(row[4]),
+                target_name=str(row[5]),
+                staging_name=str(row[6]),
+                staging_file_id=str(row[7]) if row[7] is not None else None,
+                cleanup_staging_file_id=str(row[8]) if row[8] is not None else None,
+            )
+            for row in rows
+        )
+    except sqlite3.Error as error:
+        raise _store_error(error) from None
+    finally:
+        conn.close()
+
+
+def list_live_committed_attempts_for_boot(
+    store: StateStore, *, prior_boot_id: str
+) -> tuple[RecoveryAttemptRow, ...]:
+    """COMMITTED live outcomes from one boot that need post-crash re-verification."""
+    prior_boot_id = _uuid(prior_boot_id)
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT a.attempt_id, a.permit_id, p.boot_id, a.phase, a.parent_path,"
+            " a.target_name, a.staging_name, a.staging_file_id"
+            " FROM execution_attempts a JOIN permits p ON p.permit_id = a.permit_id"
+            " WHERE p.boot_id = ? AND a.phase = 'DONE' AND a.outcome = 'COMMITTED'"
+            " AND a.outcome_source = 'live' ORDER BY a.started_at, a.attempt_id",
+            (prior_boot_id,),
+        ).fetchall()
+        return tuple(
+            RecoveryAttemptRow(
+                attempt_id=str(row[0]),
+                permit_id=str(row[1]),
+                boot_id=str(row[2]),
+                phase=AttemptPhase(str(row[3])),
+                parent_path=str(row[4]),
+                target_name=str(row[5]),
+                staging_name=str(row[6]),
+                staging_file_id=str(row[7]) if row[7] is not None else None,
+            )
+            for row in rows
+        )
+    except sqlite3.Error as error:
+        raise _store_error(error) from None
+    finally:
+        conn.close()
+
+
+def all_attempt_staging_locations(store: StateStore) -> frozenset[tuple[str, str]]:
+    """``(parent_path, staging_name)`` pairs linked to recorded attempts."""
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute("SELECT parent_path, staging_name FROM execution_attempts").fetchall()
+        return frozenset((str(row[0]), str(row[1])) for row in rows)
+    except sqlite3.Error as error:
+        raise _store_error(error) from None
+    finally:
+        conn.close()
+
+
+def finalize_recovery_attempt(
+    store: StateStore,
+    *,
+    attempt_id: str,
+    permit_id: str,
+    owner_boot_id: str,
+    recovery_boot_id: str,
+    outcome: AttemptOutcome,
+    error_code: AttemptError | None,
+    staging_deleted: bool = False,
+    annotation_reason: AttemptAnnotationReason | None = None,
+) -> None:
+    """Finalize one prior-boot attempt, with recovery audit in one transaction.
+
+    ``owner_boot_id`` is a precondition on the interrupted permit. The event is
+    written under ``recovery_boot_id`` because recovery is the activity happening
+    now. ``staging_deleted`` is the completion record of the write-ahead deletion
+    protocol: it is passed only after this process observed its own delete-by-
+    handle succeed, following a committed ``staging_deletion_intended``
+    annotation. Otherwise no deletion event is invented.
+    """
+    attempt_id, permit_id, owner_boot_id, recovery_boot_id = (
+        _uuid(attempt_id),
+        _uuid(permit_id),
+        _uuid(owner_boot_id),
+        _uuid(recovery_boot_id),
+    )
+    if (
+        type(outcome) is not AttemptOutcome
+        or (error_code is not None and type(error_code) is not AttemptError)
+        or (
+            annotation_reason is not None and type(annotation_reason) is not AttemptAnnotationReason
+        )
+    ):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT a.phase, p.state FROM execution_attempts a"
+                " JOIN permits p ON p.permit_id = a.permit_id"
+                " WHERE a.attempt_id = ? AND p.permit_id = ? AND p.boot_id = ?",
+                (attempt_id, permit_id, owner_boot_id),
+            ).fetchone()
+            if row is None or row[1] != "REDEEMING":
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            try:
+                permit_terminal = check_attempt_outcome(AttemptPhase(row[0]), outcome)
+            except PermitDomainError:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION) from None
+            cursor = conn.execute(
+                "UPDATE execution_attempts SET phase = 'DONE', outcome = ?,"
+                " outcome_source = 'recovery', error_code = ?, updated_at = ?"
+                " WHERE attempt_id = ? AND phase = ?",
+                (
+                    str(outcome),
+                    str(error_code) if error_code is not None else None,
+                    now,
+                    attempt_id,
+                    row[0],
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            cursor = conn.execute(
+                "UPDATE permits SET state = ?, state_changed_at = ?, terminal_reason = ?"
+                " WHERE permit_id = ? AND state = 'REDEEMING'",
+                (str(permit_terminal), now, str(error_code) if error_code else None, permit_id),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            if annotation_reason is not None:
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=recovery_boot_id,
+                    event_type=AuditEventType.ATTEMPT_ANNOTATED,
+                    actor_kind=ActorKind.RECOVERY,
+                    payload=AttemptAnnotatedPayload(
+                        attempt_id=attempt_id, reason=annotation_reason
+                    ),
+                    permit_id=permit_id,
+                )
+            if staging_deleted:
+                append_event(
+                    conn,
+                    at=now,
+                    boot_id=recovery_boot_id,
+                    event_type=AuditEventType.STAGING_ORPHAN_DELETED,
+                    actor_kind=ActorKind.RECOVERY,
+                    payload=StagingOrphanDeletedPayload(attempt_id=attempt_id),
+                    permit_id=permit_id,
+                )
+            event_type = {
+                AttemptOutcome.COMMITTED: AuditEventType.EXECUTION_COMMITTED,
+                AttemptOutcome.FAILED: AuditEventType.EXECUTION_FAILED,
+                AttemptOutcome.INDETERMINATE: AuditEventType.EXECUTION_INDETERMINATE,
+            }[outcome]
+            payload: AuditPayload
+            if outcome is AttemptOutcome.COMMITTED:
+                payload = ExecutionCommittedPayload(
+                    attempt_id=attempt_id, outcome_source=OutcomeSource.RECOVERY
+                )
+            elif outcome is AttemptOutcome.FAILED:
+                if error_code is None:
+                    raise StoreError(StoreFailure.INVALID_INPUT)
+                payload = ExecutionFailedPayload(
+                    attempt_id=attempt_id,
+                    outcome_source=OutcomeSource.RECOVERY,
+                    error_code=error_code,
+                )
+            else:
+                payload = ExecutionIndeterminatePayload(
+                    attempt_id=attempt_id, outcome_source=OutcomeSource.RECOVERY
+                )
+            audit_seq = append_event(
+                conn,
+                at=now,
+                boot_id=recovery_boot_id,
+                event_type=event_type,
+                actor_kind=ActorKind.RECOVERY,
+                payload=payload,
+                permit_id=permit_id,
+            )
+            conn.execute(
+                "INSERT INTO permit_transitions"
+                " (permit_id, from_state, to_state, at, actor_kind, actor_id, reason, audit_seq)"
+                " VALUES (?, 'REDEEMING', ?, ?, 'recovery', NULL, ?, ?)",
+                (
+                    permit_id,
+                    str(permit_terminal),
+                    now,
+                    str(error_code) if error_code else None,
+                    audit_seq,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM pending_contents WHERE approval_id ="
+                " (SELECT approval_id FROM permits WHERE permit_id = ?)",
+                (permit_id,),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def _valid_file_identity_text(value: str) -> bool:
+    """The durable ``vol:index`` lowercase-hex identity form, bounded."""
+    if type(value) is not str or len(value) > 64:
+        return False
+    volume, separator, index = value.partition(":")
+    hex_digits = frozenset("0123456789abcdef")
+    return bool(separator and volume and index) and set(volume + index) <= hex_digits
+
+
+def record_staging_deletion_intent(
+    store: StateStore,
+    *,
+    attempt_id: str,
+    permit_id: str,
+    owner_boot_id: str,
+    recovery_boot_id: str,
+    cleanup_staging_file_id: str,
+) -> None:
+    """Durably record that recovery is about to delete one verified staging file.
+
+    Write-ahead step of the recovery deletion protocol (ADR-052 amendment). It
+    commits *before* the irreversible delete-by-handle, so a failure here means
+    no deletion may happen. The transaction binds the identity of the exact
+    staging object recovery verified to the attempt's ``cleanup_staging_file_id``
+    (RA-2), never to ``staging_file_id``, which remains exclusively the commit-gate
+    identity:
+
+    - ``COMMIT_ISSUED``: the cleanup identity must equal the commit-gate identity;
+    - ``RESERVED``: the commit gate never ran, so ``staging_file_id`` must still
+      be NULL and stays NULL — recording a cleanup identity never implies that a
+      commit was issued.
+
+    An attempt receives at most one cleanup identity (schema write-once trigger).
+    The appended ``attempt_annotated`` event states an intent only — it never
+    claims that a deletion happened. The attempt and permit states are not changed.
+    """
+    attempt_id, permit_id, owner_boot_id, recovery_boot_id = (
+        _uuid(attempt_id),
+        _uuid(permit_id),
+        _uuid(owner_boot_id),
+        _uuid(recovery_boot_id),
+    )
+    if not _valid_file_identity_text(cleanup_staging_file_id):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    now = store.now_ms()
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT a.phase, a.staging_file_id, a.cleanup_staging_file_id, p.state"
+                " FROM execution_attempts a JOIN permits p ON p.permit_id = a.permit_id"
+                " WHERE a.attempt_id = ? AND p.permit_id = ? AND p.boot_id = ?",
+                (attempt_id, permit_id, owner_boot_id),
+            ).fetchone()
+            if row is None or row[3] != "REDEEMING" or row[0] not in ("RESERVED", "COMMIT_ISSUED"):
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            if row[2] is not None:
+                # An intent already exists; recovery never records a second one.
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            if row[0] == "COMMIT_ISSUED":
+                if row[1] != cleanup_staging_file_id:
+                    raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            elif row[1] is not None:
+                # A commit-gate identity on a RESERVED attempt is corruption.
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            cursor = conn.execute(
+                "UPDATE execution_attempts SET cleanup_staging_file_id = ?"
+                " WHERE attempt_id = ? AND phase = ? AND cleanup_staging_file_id IS NULL",
+                (cleanup_staging_file_id, attempt_id, row[0]),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            append_event(
+                conn,
+                at=now,
+                boot_id=recovery_boot_id,
+                event_type=AuditEventType.ATTEMPT_ANNOTATED,
+                actor_kind=ActorKind.RECOVERY,
+                payload=AttemptAnnotatedPayload(
+                    attempt_id=attempt_id,
+                    reason=AttemptAnnotationReason.STAGING_DELETION_INTENDED,
+                ),
+                permit_id=permit_id,
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def staging_deletion_intent_attempts(store: StateStore) -> frozenset[str]:
+    """Attempt IDs that carry a durable ``staging_deletion_intended`` annotation."""
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT payload_mj1 FROM audit_events WHERE event_type = 'attempt_annotated'"
+        ).fetchall()
+    except sqlite3.Error as error:
+        conn.close()
+        raise _store_error(error) from None
+    conn.close()
+    result: set[str] = set()
+    try:
+        for row in rows:
+            parsed = canonical.parse_mj1(bytes(row[0]))
+            # JSON-mode payloads store closed enums as strings (as chain.verify does).
+            payload = AttemptAnnotatedPayload.model_validate(parsed, strict=False)
+            if payload.reason is AttemptAnnotationReason.STAGING_DELETION_INTENDED:
+                result.add(payload.attempt_id)
+        return frozenset(result)
+    except (canonical.CanonicalError, ValidationError, TypeError):
+        raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED) from None
+
+
+def audit_committed_identity_mismatch(
+    store: StateStore, *, recovery_boot_id: str, attempt_id: str, permit_id: str
+) -> None:
+    """Append the D-10 post-crash uncertainty annotation without changing state."""
+    recovery_boot_id, attempt_id, permit_id = (
+        _uuid(recovery_boot_id),
+        _uuid(attempt_id),
+        _uuid(permit_id),
+    )
+    try:
+        with store.write_tx() as conn:
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=recovery_boot_id,
+                event_type=AuditEventType.EXECUTION_INDETERMINATE,
+                actor_kind=ActorKind.RECOVERY,
+                payload=ExecutionIndeterminatePayload(
+                    attempt_id=attempt_id, outcome_source=OutcomeSource.RECOVERY
+                ),
+                permit_id=permit_id,
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def has_committed_indeterminate_annotation(store: StateStore, *, permit_id: str) -> bool:
+    """Whether a terminal COMMITTED permit already carries a D-10 annotation."""
+    permit_id = _uuid(permit_id)
+    conn = store.connect(read_only=True)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM audit_events WHERE event_type = 'execution_indeterminate'"
+            " AND permit_id = ? LIMIT 1",
+            (permit_id,),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error as error:
+        raise _store_error(error) from None
+    finally:
+        conn.close()
+
+
+def _safe_recovery_parent_path(value: str) -> bool:
+    if type(value) is not str or len(value) > 1024:
+        return False
+    if value == "":
+        return True
+    parts = value.split("/")
+    characters = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_. -")
+    devices = {"CON", "PRN", "AUX", "NUL"}
+    devices.update(f"COM{i}" for i in range(10))
+    devices.update(f"LPT{i}" for i in range(10))
+    return len(parts) <= 16 and all(
+        part
+        and part not in (".", "..")
+        and len(part) <= 255
+        and not part.startswith(" ")
+        and not part.endswith((" ", "."))
+        and not part.casefold().startswith(".miku-")
+        and part.split(".", 1)[0].rstrip(" ").upper() not in devices
+        and set(part) <= characters
+        for part in parts
+    )
+
+
+def _safe_recovery_orphan_metadata(parent_path: str, name: str, file_id: str) -> bool:
+    characters = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_. -")
+    volume, separator, index = file_id.partition(":")
+    return (
+        _safe_recovery_parent_path(parent_path)
+        and name.startswith(".miku-stage-")
+        and bool(name.removeprefix(".miku-stage-"))
+        and len(name) <= 255
+        and set(name) <= characters
+        and bool(separator)
+        and bool(volume)
+        and bool(index)
+        and set(volume + index) <= frozenset("0123456789abcdef")
+    )
+
+
+def audit_staging_orphan_found(
+    store: StateStore,
+    *,
+    recovery_boot_id: str,
+    parent_path: str,
+    name: str,
+    size: int,
+    file_id: str,
+) -> None:
+    """Record one unknown staging-like file; recovery never deletes it."""
+    recovery_boot_id = _uuid(recovery_boot_id)
+    if (
+        type(size) is not int
+        or size < 0
+        or not _safe_recovery_orphan_metadata(parent_path, name, file_id)
+    ):
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    try:
+        with store.write_tx() as conn:
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=recovery_boot_id,
+                event_type=AuditEventType.STAGING_ORPHAN_FOUND,
+                actor_kind=ActorKind.RECOVERY,
+                payload=StagingOrphanFoundPayload(
+                    parent_path=parent_path, name=name, size=size, file_id=file_id
+                ),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def reported_staging_orphans(store: StateStore) -> frozenset[tuple[str, str, str]]:
+    """Already-reported orphan ``(parent_path, name, file_id)`` triples."""
+    conn = store.connect(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT payload_mj1 FROM audit_events WHERE event_type = 'staging_orphan_found'"
+        ).fetchall()
+    except sqlite3.Error as error:
+        conn.close()
+        raise _store_error(error) from None
+    conn.close()
+    result: set[tuple[str, str, str]] = set()
+    try:
+        for row in rows:
+            parsed = canonical.parse_mj1(bytes(row[0]))
+            payload = StagingOrphanFoundPayload.model_validate(parsed)
+            result.add((payload.parent_path, payload.name, payload.file_id))
+        return frozenset(result)
+    except (canonical.CanonicalError, ValidationError, TypeError):
+        raise StoreError(StoreFailure.STATE_INVARIANT_VIOLATED) from None
 
 
 def _approval_terminal_tx(
@@ -398,8 +1017,10 @@ def finalize_attempt(
     """P6/P7/P8: attempt → DONE and permit → its terminal outcome, with audit.
 
     The legal outcome for the attempt's current phase is decided by the domain
-    rule ``check_attempt_outcome``: a RESERVED attempt can only end FAILED, and
-    INDETERMINATE is terminal forever. Exactly one row must change per update.
+    rule ``check_attempt_outcome``. This live-executor function additionally
+    refuses ``RESERVED`` + ``INDETERMINATE``: that combination exists only for
+    fail-closed startup recovery when the workspace cannot be inspected.
+    Exactly one row must change per update.
     """
     attempt_id, permit_id, boot_id = _uuid(attempt_id), _uuid(permit_id), _uuid(boot_id)
     if type(outcome) is not AttemptOutcome or type(outcome_source) is not OutcomeSource:
@@ -418,9 +1039,16 @@ def finalize_attempt(
             if row is None or row[1] != "REDEEMING":
                 raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
             try:
-                permit_terminal = check_attempt_outcome(AttemptPhase(row[0]), outcome)
+                phase = AttemptPhase(row[0])
+                permit_terminal = check_attempt_outcome(phase, outcome)
             except PermitDomainError:
                 raise StoreError(StoreFailure.ILLEGAL_TRANSITION) from None
+            if (
+                outcome_source is OutcomeSource.LIVE
+                and phase is AttemptPhase.RESERVED
+                and outcome is AttemptOutcome.INDETERMINATE
+            ):
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
             cursor = conn.execute(
                 "UPDATE execution_attempts SET phase = 'DONE', outcome = ?, outcome_source = ?,"
                 " error_code = ?, updated_at = ? WHERE attempt_id = ? AND phase = ?",

@@ -52,7 +52,7 @@ Approvals and permits are separate records (spec section 7).
 `REDEEMING -> COMMITTED | FAILED | INDETERMINATE | REVOKED` (revocation only before the commit gate).
 `COMMITTED`, `FAILED`, `INDETERMINATE`, `EXPIRED` and `REVOKED` are terminal. Nothing ever returns to `ISSUED`.
 
-**Execution attempt:** `RESERVED -> COMMIT_ISSUED -> DONE` (or `RESERVED -> DONE` with outcome `FAILED`).
+**Execution attempt:** `RESERVED -> COMMIT_ISSUED -> DONE` (or `RESERVED -> DONE`). A live `RESERVED` attempt ends `FAILED`; startup recovery ordinarily does the same, but spec 14.3 requires `INDETERMINATE` when the workspace itself cannot be inspected.
 
 The earlier single lifecycle `PENDING -> APPROVED -> CONSUMED` maps as follows: `PENDING` is the approval's `PENDING_APPROVAL`; `APPROVED` is the approval's `APPROVED` plus the permit's `ISSUED`; `CONSUMED` is the permit's `ISSUED -> REDEEMING` transition. **The permit is permanently consumed when that transition commits**, before any filesystem I/O.
 

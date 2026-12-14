@@ -239,7 +239,7 @@ def test_full_permit_lifecycle_committed(env):
 
 
 def test_reserved_attempt_cannot_commit_outcome(env):
-    """RESERVED attempts may only end FAILED — the domain rule is enforced."""
+    """A RESERVED live attempt can never be committed — the rule is enforced."""
     store, boot, clock = env
     _, pid, _, ih = seed_active_permit(store, boot, now=clock.now)
     att = reserve(store, boot, pid, permit_secret(store, pid), ih, clock)
@@ -260,6 +260,26 @@ def test_reserved_attempt_cannot_commit_outcome(env):
         == "RESERVED"
     )
     assert "execution_committed" not in audit_types(store)
+
+
+def test_live_reserved_attempt_cannot_end_indeterminate(env):
+    """RESERVED+INDETERMINATE is reserved for fail-closed startup recovery only."""
+    store, boot, clock = env
+    _, pid, _, ih = seed_active_permit(store, boot, now=clock.now)
+    att = reserve(store, boot, pid, permit_secret(store, pid), ih, clock)
+    with pytest.raises(StoreError) as err:
+        repo.finalize_attempt(
+            store,
+            attempt_id=att,
+            permit_id=pid,
+            outcome=AttemptOutcome.INDETERMINATE,
+            outcome_source=OutcomeSource.LIVE,
+            error_code=None,
+            boot_id=boot.boot_id,
+        )
+    assert err.value.code is StoreFailure.ILLEGAL_TRANSITION
+    assert row(store, "SELECT state FROM permits WHERE permit_id = ?", (pid,))[0] == "REDEEMING"
+    assert "execution_indeterminate" not in audit_types(store)
 
 
 def test_failed_before_commit(env):

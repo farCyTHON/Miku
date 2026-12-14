@@ -979,3 +979,295 @@ event and would never reach the code under test. Retargeted:
 and the two refusal-audit-failure tests (`permit_unavailable`, and every
 append after the pop). Their assertions are unchanged or stricter: they now
 also prove that only the call's receipt and redeem decision exist.
+
+## ADR-052: Startup crash recovery, identity reconciliation and recovery annotations (M4.5)
+
+**Status.** Implemented on the M4.5 branch, pending independent review. This decision
+supersedes the M4.0 shorthand that a `RESERVED` attempt can end only `FAILED` in one
+narrow circumstance required by spec 14.3; it does not permit live execution to use
+that outcome.
+
+**Context.** M4.4 made the write protocol durable up to the commit gate but left
+process crashes as operator reconstruction work. Spec 14 requires recovery after the
+store, workspace-instance and fingerprint checks and before any listener accepts
+connections. Recovery must never re-execute a write, never rename, and never delete
+an entry merely because its name looks like Miku staging.
+
+**NTFS identity basis.** Before using identity for classification, the behavior in
+spec 14.4 was tested on real Windows/local NTFS through the existing primitives, not
+through mocks. In both `FileRenameInformation` modes — no replacement and permitted
+replacement — the exact `(volume serial, file index high, file index low)` tuple was
+unchanged by the same-directory rename and the post-rename name was the recorded
+target. The regression test is `tests/security/test_ntfs_rename_identity.py`. This is
+strong evidence for the journaled rename in the supported local-NTFS configuration,
+not cryptographic proof: file-reference sequence behavior, power loss and filter
+drivers remain outside the proof.
+
+**Boot cleanup.** A prior boot with `ended_at IS NULL` is unclean. Recovery records
+`recovery_started`, cancels that boot's surviving `PENDING_APPROVAL` rows and revokes
+its surviving `ISSUED` permits with `boot_changed`, then reconciles attempts. Terminal
+approval and permit rows are never changed. In-memory permit secrets are dropped as a
+whole-registry restart action where a registry exists; production has no permit
+registry. A clean boot is not reconciled.
+
+**Attempt reconciliation.** Every attempt is finalized in its own `BEGIN IMMEDIATE`
+transaction. The transaction contains the attempt update, permit transition row,
+audit events and pending-content deletion; an audit failure rolls all of them back
+and recovery fails closed. `RECOVERY` is the actor and `recovery` the outcome source.
+No generic state setter exists.
+
+- `RESERVED`: no committed commit gate existed, so the live write is `FAILED` with
+  `recovery_no_rename`. If the exact recorded staging entry is present and passes the
+  handle inspection, it is deleted by handle in the same recovery flow and the
+  deletion is audited in the same finalization transaction.
+- `COMMIT_ISSUED`: the recorded staging identity is compared with the target first.
+  A target match finalizes `COMMITTED` without re-execution. Otherwise a staging
+  match proves the rename did not happen; the verified staging entry is deleted by
+  handle and the outcome is `FAILED`. If neither entry has the recorded identity, the
+  outcome is terminal `INDETERMINATE`.
+- If the workspace itself cannot be inspected, spec 14.3 requires every unfinished
+  `REDEEMING` attempt to become `INDETERMINATE`, including a `RESERVED` attempt, and
+  startup fails. This is the sole expansion of the M4.0 outcome table. The live
+  `finalize_attempt` repository path explicitly refuses `RESERVED` plus
+  `INDETERMINATE`; only the recovery finalization path may use it. This is not a
+  claim that a Miku rename might have occurred without `COMMIT_ISSUED`; it is the
+  specification's fail-closed classification when even the workspace evidence needed
+  for reconciliation is unavailable.
+
+**Inspection and deletion boundary.** `RestrictedWorkspace` exposes only three narrow
+recovery operations: verify the pinned root, inspect one recorded file relative to a
+validated workspace-relative parent, delete one recorded staging file by handle after
+re-validating exact name, regular-file type, non-reparse status, one link and exact
+identity, and enumerate staging-like names recursively without following reparse
+points. No host path is reconstructed for `os` operations. Recovery never writes file
+content and never calls `rename_created`.
+
+**Reporting instead of unsafe deletion.** If a recorded staging entry cannot be
+inspected safely or a verified cleanup cannot complete, recovery does not invent a
+deletion event. It appends an `attempt_annotated` event in the same transaction as
+the attempt outcome with a closed reason (`unsafe_staging_entry`,
+`staging_cleanup_failed`, `target_uninspected` or `staging_uninspected`). Unknown
+`.miku-stage-*` entries are audited as `staging_orphan_found` with only
+workspace-relative parent, exact name, size and NTFS identity. They are not deleted,
+renamed or treated as owned merely because of their name. Known-record matching uses
+`(parent_path, staging_name)`, not the name alone.
+
+**Unclean-boot committed verification.** For D-10, every live `COMMITTED` attempt
+from the unclean boot has its target identity checked again. A mismatch does not
+rewrite terminal history: the permit and attempt remain `COMMITTED`, one
+`execution_indeterminate` recovery annotation is appended, and diagnostics receive
+the closed `committed_identity_mismatch` alert. Re-running recovery does not duplicate
+the annotation. Content hash comparison remains a possible future strengthening; the
+current check is identity-based and cannot detect in-place modification that preserves
+the file index.
+
+**Startup and production boundary.** `server_cli` still composes
+`ToolExecutor(workspace)` with no policy engine, no `PermitGate`, no Cedar selection
+and no environment-variable bypass. Recovery runs after verified boot registration
+and before `create_starlette_app` is passed to uvicorn; a recovery exception exits
+before either listener can accept connections. The concrete Cedar import was removed
+from the fingerprint module's dependency path: the protected tool catalog is already
+adapter-neutral there, so production startup verification does not import cedarpy.
+Because recovery is a reviewed security-relevant implementation change,
+`implementation.version` is now 2 and the static tool manifest was regenerated in the
+same change. The source tripwire now also covers `authorization/recovery.py`.
+
+**Idempotence.** `recovery_completed` is the durable marker for a reconciled prior
+boot. A successful rerun has no attempt rows left to finalize, does not change
+terminal states, does not duplicate orphan reports or committed-mismatch annotations,
+and does not repeat filesystem effects. An interrupted recovery may honestly have a
+second `recovery_started` event when it is retried; state transitions themselves are
+conditional and terminal.
+
+**Rejected alternatives.** Re-executing the write, renaming leftover staging into the
+target, deleting all `.miku-stage-*` names, silently skipping an uninspectable
+attempt, treating an audit failure as successful recovery, or moving recovery after
+listener startup were all rejected as violations of spec 14/15.
+
+**Amendment — independent-audit remediation (M4.5-001, M4.5-002).** Status: implemented,
+pending independent re-review. The independent audit returned PASS WITH CONDITIONS
+with two findings; both are remediated without changing any recovery classification.
+
+*M4.5-001, post-migration chain verification.* `open_store` previously verified the
+chain read-only and then applied missing migrations without verifying again, yet
+migration 0002 rebuilds `audit_events` by copying every row. Startup order is now:
+lock → `quick_check` and migration-row verification → full chain verification
+(pre-write; nothing is written to a store that fails it) → transactional migration →
+**full chain verification again on a fresh read-only connection** → schema-object
+verification → return. The second verification runs only when a migration was
+applied; with no migration the database bytes did not change under the instance
+lock, so repeating it would add nothing. A post-migration failure is reported only
+through diagnostics as `audit_chain_invalid`, raises `StoreError`, and no boot row,
+recovery write or listener follows. *(Superseded in part by the RA-1 amendment
+below: the post-migration verification now also runs inside the migration
+transaction and must reproduce the pre-migration chain identity before COMMIT, so a
+history-changing migration never commits; a durable checkpoint covers the
+post-commit window.)*
+
+*M4.5-002, write-ahead staging deletion.* Recovery previously deleted a verified
+staging file before the finalization transaction that carried
+`staging_orphan_deleted`; an audit failure rolled back the record but not the
+deletion. The protocol is now:
+
+1. verify the exact recorded staging object by handle (unchanged checks: exact name,
+   regular file, not a reparse point, one link, identity, pinned-root parent chain);
+2. commit `record_staging_deletion_intent`: an `attempt_annotated` event with the
+   closed reason `staging_deletion_intended`, and the verified identity bound to the
+   attempt's dedicated, write-once `cleanup_staging_file_id` (RA-2 amendment below;
+   the first remediation draft reused `staging_file_id` and was replaced). If this
+   transaction fails, nothing is deleted and startup fails closed;
+3. delete by handle through the unchanged `delete_recorded_staging`;
+4. commit the attempt finalization with `staging_orphan_deleted` only if step 3 was
+   observed to succeed. If this transaction fails, startup fails closed and the
+   durable intent remains.
+
+An unfinished attempt carrying an intent is reconciled before identity
+classification, because the intent already proves that the recorded staging
+object existed with the recorded identity after the writer died, i.e. no Miku rename
+happened: the write outcome stays `FAILED` (`recovery_no_rename`). Only the staging
+disposition is reconciled: the same object still present is deleted now under the
+existing intent (no second intent) and completion recorded; an absent name records
+`staging_deletion_unconfirmed` and **no** `staging_orphan_deleted` (absence is not
+attributed to Miku); a different, uninspectable, reparse or multi-link object
+records `staging_deletion_unresolved` and is never deleted. If the workspace is
+unavailable, the spec 14.3 `INDETERMINATE` rule is unchanged and the attempt also
+receives `staging_deletion_unresolved`.
+
+No new audit event type or table was introduced: the three closed reasons extend
+`AttemptAnnotationReason`, which is payload vocabulary inside the existing
+`attempt_annotated` event. (RA-2 later added one column through migration 0003.) Rejected alternatives: a new event type (needs
+another `audit_events` rebuild migration for its CHECK constraint); a new
+reconciliation table (a migration for state the attempt row already models); and
+treating a later absence as a confirmed deletion (dishonest).
+
+*Remaining limit.* NTFS and SQLite cannot commit atomically together. The protocol
+guarantees that no deletion happens without a prior durable intent and that no
+deletion is claimed that was not observed, but a crash or audit failure between
+the delete and the completion record leaves the deletion recorded only as
+`staging_deletion_unconfirmed`. `implementation.version` stays 2: this remediation
+is part of the same, not yet checkpointed, M4.5 security change; the tripwire
+baselines were updated for the changed reviewed sources.
+
+**Amendment — re-audit conditions RA-1, RA-2, RA-3.** Status: implemented, pending
+genuinely independent review. The re-audit returned PASS WITH CONDITIONS.
+
+*RA-1, audit-chain identity across migration.* `verify_chain` proves only that the
+rows present form a valid chain from the genesis value; a migration that removed
+the newest events, or all of them, left a valid shorter chain that the
+post-migration verification accepted. The audit-chain identity is now the pair
+(verified event count, head event hash) from the full pre-migration verification:
+
+1. before any write, full read-only `verify_chain` establishes the expected identity;
+2. the migration transaction (`BEGIN IMMEDIATE`) first re-reads count and head hash
+   and requires them to equal the expected identity, then writes the durable
+   checkpoint `store_meta['migration_audit_identity'] = "<count>:<head>"`;
+3. all pending migrations apply;
+4. full `verify_chain` runs **inside the same transaction** on the migrated view and
+   must reproduce exactly the expected identity — otherwise ROLLBACK: a migration
+   that alters, inserts, removes or truncates audit history never commits;
+5. after COMMIT, full read-only `verify_chain` of the committed store must again
+   equal the expected identity;
+6. only then is the checkpoint deleted (conditional on its exact value).
+
+While a checkpoint exists, every start requires the full pre-write verification to
+equal it before anything else happens; a mismatch or malformed value refuses the
+store (`audit_chain_invalid/migration_audit_identity_changed`, diagnostics only).
+A crash between COMMIT and step 6, or a post-commit verification failure, therefore
+cannot be forgotten: later starts stay offline until the recorded identity is
+proven again, and nothing is repaired automatically. With no pending migration and
+no checkpoint the single pre-write verification is unchanged. Future migrations that
+legitimately need to change audit history must introduce an explicit, reviewed
+mechanism; none exists.
+
+*RA-2, separate cleanup identity.* `staging_file_id` again has exactly its specified
+meaning: the commit-gate identity F (spec P5), written only by `commit_gate`.
+Migration 0003 adds `execution_attempts.cleanup_staging_file_id`, written only by
+`record_staging_deletion_intent` in the same transaction as the
+`staging_deletion_intended` annotation, for the exact staging object recovery
+verified. Invariants, enforced in the repository and by four new required triggers:
+
+- NULL on insert (`attempts_cleanup_id_initial`);
+- write-once, including no reset to NULL (`attempts_cleanup_id_write_once`);
+- can be established only while the attempt is `RESERVED` or `COMMIT_ISSUED`
+  (`attempts_cleanup_id_unfinished_only`);
+- whenever both identities exist they are equal, in either write order
+  (`attempts_cleanup_id_matches_commit_gate`).
+
+A `RESERVED` intent records the cleanup identity and leaves `staging_file_id` NULL,
+so a non-null `staging_file_id` again implies the commit gate was issued.
+`COMMITTED` classification, the `COMMIT_ISSUED` target/staging comparison and D-10
+use only `staging_file_id`; intent reconciliation uses only
+`cleanup_staging_file_id`. Migration 0003 is `ADD COLUMN` plus triggers: no table
+rebuild, existing rows receive NULL, and the RA-1 batch proves the audit chain's
+identity unchanged. A working-tree store created by the superseded first
+remediation draft (identity in `staging_file_id`, cleanup column NULL) fails closed
+on reconciliation (`invalid_input`); no released or checkpointed store contains one.
+
+*RA-3.* Regression tests now cover workspace unavailability with a pending intent,
+directory and junction substitution under an intent, a real `os._exit` crash inside
+the uncommitted intent transaction, and `staging_cleanup_failed` reached on a later
+startup (fault-injected; a real deny-DELETE ACE in this environment makes the object
+uninspectable and yields `staging_deletion_unresolved`, also tested). Existing
+semantics are kept: a cleanup failure is annotated and the attempt finalized
+`FAILED`, and startup continues because spec 14.3 requires reporting, not refusal,
+for an object that cannot be cleaned; unsafe entries still fail the scan closed.
+
+*Proposed specification amendment (reported, not applied to MILESTONE_4_SPEC.md).*
+(1) §8 schema: add `cleanup_staging_file_id TEXT -- 'vol:index' hex, recovery
+deletion-intent identity` to `execution_attempts`, with the four triggers above;
+`staging_file_id` remains "recorded at the commit gate". (2) §12.6/§14.1: the
+migration step preserves audit-chain identity and uses the `store_meta`
+checkpoint described above. (3) §12.2: `attempt_annotated` reasons include
+`staging_deletion_intended`, `staging_deletion_unconfirmed` and
+`staging_deletion_unresolved`. These require explicit approval before the
+specification text is changed.
+
+## ADR-053: Strengthened cleanup-identity trigger via additive migration 0004 (M4.5 IF-1)
+
+**Status.** Implemented on the M4.5 branch, pending independent review. Resolves
+implementation finding IF-1 of the Revision-2 specification amendment review.
+
+**Context.** The Revision-2 review's adversarial SQL probes demonstrated that
+migration 0003's `attempts_cleanup_id_unfinished_only` trigger evaluates only
+`OLD.phase`. Because SQLite triggers observe the pre-statement row, one UPDATE
+could perform the terminal phase transition (`RESERVED`/`COMMIT_ISSUED` to
+`DONE`) and the first cleanup-identity assignment in the same statement, leaving
+a finished row carrying a cleanup identity. Production repository code never
+performs such a combined write — every `UPDATE execution_attempts` site is
+single-purpose — and recovery never reads a finished row's cleanup identity, so
+this was a defense-in-depth gap rather than a reachable vulnerability. The owner
+chose to strengthen the schema-level invariant instead of accepting the
+limitation.
+
+**Migration strategy.** Applied migration scripts are hash-verified immutable at
+startup: editing 0003 in place would make every database that already applied it
+fail permanently closed with `migration_checksum_mismatch`, and no mechanism
+exists to re-apply a corrected script. Because such databases cannot be proven
+nonexistent (the uncheckpointed working tree has been exercised extensively),
+the correction is the additive migration `0004_strengthen_cleanup_identity.sql`:
+it drops the trigger and recreates it with the strengthened condition
+(`OLD.phase` AND `NEW.phase` must both be unfinished for a first assignment).
+The migration touches no table and no row — one trigger definition only — so the
+RA-1 audit-chain identity is trivially preserved, existing stores converge to
+the identical final schema by applying only 0004, and fresh stores apply 0003
+and 0004 in one batch. `REQUIRED_TRIGGERS` is unchanged because the trigger name
+is unchanged.
+
+**Decision.** The strengthened invariant is: a cleanup identity may be
+established only while the attempt is unfinished both before and after the
+statement. Write-once, no-reset-to-NULL, initial-NULL, both-identities-match and
+the existing phase state machine are unchanged. `implementation.version` stays
+2: this is still the same uncheckpointed M4.5 change, consistent with the RA
+remediation precedent; the tripwire baseline for `storage/database.py` is
+updated in the same reviewed change.
+
+**Consequences.** The combined-statement probes are now rejected with
+`illegal_attempt_transition` for both phases, proven by direct-SQL adversarial
+tests in `tests/security/test_cleanup_identity_trigger.py`. Fault-injection test
+migrations in the storage test suite are renumbered 4 to 5 because version 4 is
+now a real migration. A schema-level limitation worth noting honestly: startup
+trigger verification checks presence by name, not definition text — a same-user
+writer with raw file access could substitute a weaker body, but that actor is
+already inside the documented trust boundary (THREAT_MODEL: the store triggers
+exist to catch implementation bugs on Miku's own write paths, not to defend
+against writers with file access).

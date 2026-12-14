@@ -97,6 +97,60 @@ class BootStartedPayload(StrictModel):
     tool_set_fingerprint: str
 
 
+class RecoveryStartedPayload(StrictModel):
+    """The current boot began reconciling one unclean prior boot."""
+
+    prior_boot_id: str
+
+
+class RecoveryCompletedPayload(StrictModel):
+    """The current boot completed reconciliation of one unclean prior boot."""
+
+    prior_boot_id: str
+
+
+class StagingOrphanFoundPayload(StrictModel):
+    """Safe location metadata for an unknown staging-like workspace file."""
+
+    parent_path: str
+    name: str
+    size: int
+    file_id: str
+
+
+class AttemptAnnotationReason(StrEnum):
+    """Closed recovery annotations that never alter a terminal outcome."""
+
+    UNSAFE_STAGING_ENTRY = "unsafe_staging_entry"
+    STAGING_CLEANUP_FAILED = "staging_cleanup_failed"
+    TARGET_UNINSPECTED = "target_uninspected"
+    STAGING_UNINSPECTED = "staging_uninspected"
+    # Write-ahead staging deletion (ADR-052 amendment). The intent is durable
+    # before the irreversible delete and never claims that a deletion happened;
+    # ``staging_orphan_deleted`` is appended only after this process observed
+    # its own delete-by-handle succeed.
+    STAGING_DELETION_INTENDED = "staging_deletion_intended"
+    # A later recovery found the intended object absent: Miku may have deleted
+    # it, but the deletion cannot be attributed, so no deletion is claimed.
+    STAGING_DELETION_UNCONFIRMED = "staging_deletion_unconfirmed"
+    # A later recovery found a different object, or an uninspectable entry, at
+    # the recorded name: nothing was deleted and the disposition is unresolved.
+    STAGING_DELETION_UNRESOLVED = "staging_deletion_unresolved"
+
+
+class AttemptAnnotatedPayload(StrictModel):
+    """A closed recovery annotation attached to one execution attempt."""
+
+    attempt_id: str
+    reason: AttemptAnnotationReason
+
+
+class StagingOrphanDeletedPayload(StrictModel):
+    """A recorded staging file was deleted for the linked attempt."""
+
+    attempt_id: str
+
+
 class ApprovalCancelledPayload(StrictModel):
     reason: CancelReason
 
@@ -376,6 +430,11 @@ class AuditVerifyFailedPayload(StrictModel):
 AuditPayload = (
     EmptyPayload
     | BootStartedPayload
+    | RecoveryStartedPayload
+    | RecoveryCompletedPayload
+    | StagingOrphanFoundPayload
+    | StagingOrphanDeletedPayload
+    | AttemptAnnotatedPayload
     | ApprovalCancelledPayload
     | PermitUnavailablePayload
     | PermitRevokedPayload
@@ -405,6 +464,12 @@ AuditPayload = (
 # the paths that produce those events, exactly as spec 12.8 requires.
 PAYLOAD_MODELS: dict[AuditEventType, type[AuditPayload]] = {
     AuditEventType.BOOT_STARTED: BootStartedPayload,
+    AuditEventType.BOOT_STOPPED: EmptyPayload,
+    AuditEventType.RECOVERY_STARTED: RecoveryStartedPayload,
+    AuditEventType.RECOVERY_COMPLETED: RecoveryCompletedPayload,
+    AuditEventType.STAGING_ORPHAN_FOUND: StagingOrphanFoundPayload,
+    AuditEventType.STAGING_ORPHAN_DELETED: StagingOrphanDeletedPayload,
+    AuditEventType.ATTEMPT_ANNOTATED: AttemptAnnotatedPayload,
     AuditEventType.APPROVAL_REQUEST_DEDUPLICATED: EmptyPayload,
     AuditEventType.APPROVAL_EXPIRED: EmptyPayload,
     AuditEventType.APPROVAL_CANCELLED: ApprovalCancelledPayload,

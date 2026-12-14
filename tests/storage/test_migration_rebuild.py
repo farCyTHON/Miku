@@ -79,7 +79,7 @@ def test_rebuild_on_fk_populated_store_preserves_everything(v1_populated):
     assert transitions == snapshot["transitions"]
     assert violations == []
     assert triggers == ["audit_contiguous", "audit_no_delete", "audit_no_update"]
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,), (4,)]
 
     # Chain verification passes on the migrated store.
     conn = store.connect(read_only=True)
@@ -124,7 +124,7 @@ def test_empty_store_upgrade_still_works(tmp_path):
     conn = store.connect(read_only=True)
     versions = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
     conn.close()
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,), (4,)]
     store.close()
 
 
@@ -141,7 +141,7 @@ def test_ordinary_upgrade_without_transitions(tmp_path):
     conn = store.connect(read_only=True)
     versions = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
     conn.close()
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,), (4,)]
     store.close()
 
 
@@ -153,7 +153,7 @@ def test_failed_rebuild_migration_rolls_back(tmp_path, monkeypatch):
     original_script = dbmod._migration_script
 
     def fake_script(name: str) -> bytes:
-        if name == "0003_broken.sql":
+        if name == "0005_broken.sql":
             return b"CREATE TABLE t1 (x); INVALID SQL HERE;"
         return original_script(name)
 
@@ -162,18 +162,18 @@ def test_failed_rebuild_migration_rolls_back(tmp_path, monkeypatch):
 
         return hashlib.sha256(fake_script(name)).hexdigest()
 
-    monkeypatch.setattr(dbmod, "MIGRATIONS", original + (MigrationSpec(3, "0003_broken.sql"),))
+    monkeypatch.setattr(dbmod, "MIGRATIONS", original + (MigrationSpec(5, "0005_broken.sql"),))
     monkeypatch.setattr(dbmod, "_migration_script", fake_script)
     monkeypatch.setattr(dbmod, "_script_hash", fake_hash)
     with pytest.raises(StoreError) as caught:
         open_store(tmp_path / "state")
     assert caught.value.code == "store_schema_mismatch"
-    # Rollback complete: no version-3 row, no t1 table, store still opens cleanly.
+    # Rollback complete: no version-4 row, no t1 table, store still opens cleanly.
     conn = sqlite3.connect(tmp_path / "state" / "miku.sqlite3")
     versions = conn.execute("SELECT version FROM schema_migrations").fetchall()
     tables = conn.execute("SELECT name FROM sqlite_schema WHERE name = 't1'").fetchall()
     conn.close()
-    assert sorted(v[0] for v in versions) == [1, 2]
+    assert sorted(v[0] for v in versions) == [1, 2, 3, 4]
     assert tables == []
     monkeypatch.undo()
     store = open_store(tmp_path / "state")
@@ -221,7 +221,7 @@ def test_fk_violation_inside_rebuild_batch_is_caught_before_commit(tmp_path, mon
     )
 
     def fake_script(name: str) -> bytes:
-        if name == "0003_evil.sql":
+        if name == "0005_evil.sql":
             return evil
         return original_script(name)
 
@@ -233,7 +233,7 @@ def test_fk_violation_inside_rebuild_batch_is_caught_before_commit(tmp_path, mon
     monkeypatch.setattr(
         dbmod,
         "MIGRATIONS",
-        original + (MigrationSpec(3, "0003_evil.sql", fk_disabled_rebuild=True),),
+        original + (MigrationSpec(5, "0005_evil.sql", fk_disabled_rebuild=True),),
     )
     monkeypatch.setattr(dbmod, "_migration_script", fake_script)
     monkeypatch.setattr(dbmod, "_script_hash", fake_hash)
@@ -244,5 +244,5 @@ def test_fk_violation_inside_rebuild_batch_is_caught_before_commit(tmp_path, mon
     versions = conn.execute("SELECT version FROM schema_migrations").fetchall()
     orphans = conn.execute("SELECT count(*) FROM permit_transitions").fetchone()[0]
     conn.close()
-    assert sorted(v[0] for v in versions) == [1, 2]
+    assert sorted(v[0] for v in versions) == [1, 2, 3, 4]
     assert orphans == 0

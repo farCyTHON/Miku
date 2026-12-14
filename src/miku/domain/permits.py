@@ -576,8 +576,10 @@ ACTIVE_PERMIT_STATES: Final = frozenset({PermitState.ISSUED, PermitState.REDEEMI
 
 _OUTCOMES_BY_PHASE: Final[Mapping[AttemptPhase, frozenset[AttemptOutcome]]] = MappingProxyType(
     {
-        # The rename was never issued, so the only truthful outcome is FAILED.
-        AttemptPhase.RESERVED: frozenset({AttemptOutcome.FAILED}),
+        # The rename was never issued, so recovery ordinarily proves FAILED.
+        # INDETERMINATE is nevertheless terminal for the exceptional fail-closed
+        # case in which the workspace itself cannot be inspected during recovery.
+        AttemptPhase.RESERVED: frozenset({AttemptOutcome.FAILED, AttemptOutcome.INDETERMINATE}),
         AttemptPhase.COMMIT_ISSUED: frozenset(
             {AttemptOutcome.COMMITTED, AttemptOutcome.FAILED, AttemptOutcome.INDETERMINATE}
         ),
@@ -652,8 +654,9 @@ def check_permit_revocation(state: PermitState, attempt_phase: AttemptPhase | No
 def check_attempt_outcome(phase: AttemptPhase, outcome: AttemptOutcome) -> PermitState:
     """Validate ``phase -> DONE`` with ``outcome`` and return the permit's terminal state.
 
-    ``RESERVED`` (rename never issued) may only end ``FAILED``. ``COMMIT_ISSUED`` may
-    end ``COMMITTED``, ``FAILED`` or ``INDETERMINATE``.
+    ``RESERVED`` (rename never issued) ordinarily ends ``FAILED``; only fail-closed
+    recovery may end it ``INDETERMINATE`` when the workspace cannot be inspected.
+    ``COMMIT_ISSUED`` may end ``COMMITTED``, ``FAILED`` or ``INDETERMINATE``.
     """
     check_attempt_transition(phase, AttemptPhase.DONE)
     if type(outcome) is not AttemptOutcome or outcome not in _OUTCOMES_BY_PHASE[phase]:

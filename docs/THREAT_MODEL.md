@@ -86,11 +86,20 @@ Additional limitations:
   encryption, and other metadata are not preserved. Real sensitive directories
   are unsuitable for this educational workspace.
 - A crash or failed cleanup may leave private staging content inside the workspace.
-  Reserved staging names cannot be accessed by the three tools; operators must
-  remove stale artifacts through a trusted recovery procedure.
-- A committed write may precede a failed/lost response. Full crash durability,
-  exactly-once execution, hostile memory mappings, and filter-driver behavior
-  have not been proven.
+  Reserved staging names cannot be accessed by the three tools. Startup recovery
+  deletes only the exact recorded staging entry after handle, type, link-count and
+  identity validation; unknown staging-like files are audited for operator cleanup
+  and are never automatically deleted. That deletion is write-ahead audited: the
+  intent commits first (an intent failure deletes nothing) and completion is
+  claimed only after the delete was observed. NTFS and SQLite still cannot commit
+  atomically together, so after a crash or audit failure between the delete and
+  its completion record the audit trail honestly says
+  `staging_deletion_unconfirmed` rather than proving who removed the file.
+- A committed write may precede a failed/lost response. Recovery classifies the
+  interrupted attempt from durable phase and NTFS identity, but identity is strong
+  evidence rather than cryptographic proof. In-place modification that preserves
+  the file index, power-loss interactions, hostile memory mappings and filter
+  drivers remain outside the proven guarantee.
 - Cedar, approval permits, authenticated transport, tool integrity, and durable
   audit remain prerequisites for externally accessible successful execution.
 

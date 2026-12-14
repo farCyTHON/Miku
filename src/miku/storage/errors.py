@@ -41,6 +41,9 @@ class StoreErrorDetail(StrEnum):
     SCHEMA_TRIGGER_MISSING = "schema_trigger_missing"
     SCHEMA_EDGE_MISMATCH = "schema_edge_mismatch"
     SCHEMA_FK_VIOLATION = "schema_fk_violation"
+    # RA-1: a migration changed the audit chain's identity (event count or head
+    # hash), or a durable migration-integrity checkpoint disagrees with the chain.
+    MIGRATION_AUDIT_IDENTITY_CHANGED = "migration_audit_identity_changed"
 
 
 class StoreError(ValueError):

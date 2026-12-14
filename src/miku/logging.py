@@ -17,6 +17,7 @@ class LogEvent(StrEnum):
     POLICY_DECISION = "policy_decision"
     UNSTRUCTURED_SUPPRESSED = "unstructured_suppressed"
     STORE_INTEGRITY_FAILURE = "store_integrity_failure"
+    RECOVERY_ALERT = "recovery_alert"
 
 
 class LogPayload(StrictModel):

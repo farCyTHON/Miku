@@ -45,7 +45,6 @@ from miku.domain.models import (
 )
 from miku.domain.permits import MAX_WRITE_CONTENT_BYTES
 from miku.gateway.server import _TOOL_ARGUMENTS, SERVER_NAME, SERVER_VERSION
-from miku.policy.cedar import SUPPORTED_ACTIONS
 
 ENCODED_KEY = re.compile(r"^k[a-z0-9_]{0,62}$", re.ASCII)
 _MJ1_KEY_MAX: Final = 64
@@ -54,7 +53,7 @@ TOOLS: Final = frozenset({"list_files", "read_file", "write_file"})
 """Exactly the protected tool catalog; missing, extra or duplicate tools fail closed."""
 
 IMPLEMENTATION_ID: Final = "miku-filesystem"
-IMPLEMENTATION_VERSION: Final = 1
+IMPLEMENTATION_VERSION: Final = 2
 """Manually reviewed implementation identity (spec 11.5). Bump only with a
 reviewed security-relevant behavior change, in the same change as the tripwire
 baseline and the regenerated manifest."""
@@ -221,9 +220,10 @@ def build_contract(tool: str, advertised: object) -> dict[str, object]:
     """
     if tool not in TOOLS or tool not in _TOOL_ARGUMENTS:
         raise canonical.CanonicalError("mj1_unsupported_type")
-    if tool not in SUPPORTED_ACTIONS:
-        # The Cedar action is the tool spelling by construction; if the adapter's
-        # supported set ever disagrees, the contract cannot be trusted.
+    # The policy action is the tool spelling by construction. Keeping the catalog
+    # in this adapter-neutral module prevents production startup verification
+    # from importing any concrete policy engine.
+    if tool not in TOOLS:
         raise canonical.CanonicalError("mj1_unsupported_type")
     required, allowed = _TOOL_ARGUMENTS[tool]
     return {

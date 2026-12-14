@@ -14,6 +14,7 @@ from miku.workspace.models import (
     FileContent,
     FileEntry,
     FileListing,
+    RecoveryFileEntry,
     ToolResult,
     WorkspaceLimits,
     WriteReceipt,
@@ -102,6 +103,143 @@ class RestrictedWorkspace:
             if not self._native.inspect_handle(parent, expected_name=name).directory:
                 raise WorkspaceError("unsafe_entry")
         return parent
+
+    @staticmethod
+    def _recovery_parent_parts(parent_path: str) -> tuple[str, ...]:
+        """Validate a durable workspace-relative parent path before handle traversal."""
+        if type(parent_path) is not str or len(parent_path) > 1024:
+            raise WorkspaceError("invalid_path")
+        if parent_path == "":
+            return ()
+        parts = tuple(parent_path.split("/"))
+        if len(parts) > 16:
+            raise WorkspaceError("invalid_path")
+        for part in parts:
+            try:
+                if validate_path(part) != (part,):
+                    raise WorkspaceError("invalid_path")
+            except WorkspaceError:
+                raise WorkspaceError("invalid_path") from None
+        return parts
+
+    def verify_recovery_access(self) -> None:
+        """Prove that the pinned root is still the verified directory for recovery."""
+        with self._lock:
+            if self._closed:
+                raise WorkspaceError("workspace_closed")
+            info = self._native.inspect_handle(self._root)
+            if info.identity != self._identity or not info.directory:
+                raise WorkspaceError("unsafe_entry")
+
+    def inspect_recovery_file(self, parent_path: str, name: str) -> RecoveryFileEntry | None:
+        """Inspect one recorded workspace file by handle without modifying it.
+
+        This is intentionally narrower than a filesystem API: the parent is a
+        validated workspace-relative path, the child is exactly one non-directory
+        name, and all traversal starts at the pinned root handle. ``None`` means
+        the named entry is absent; unsafe or inaccessible entries raise the
+        workspace's closed errors.
+        """
+        parts = self._recovery_parent_parts(parent_path)
+        with self._lock, ExitStack() as stack:
+            self.verify_recovery_access()
+            parent = self._directory(parts, stack)
+            child = self._native.open_child(parent, name, directory=False, missing_ok=True)
+            if child is None:
+                return None
+            with child:
+                info = self._native.inspect_handle(child, expected_name=name)
+                if info.directory:
+                    raise WorkspaceError("unsafe_entry")
+                return RecoveryFileEntry(
+                    parent_path=parent_path,
+                    name=name,
+                    size=info.size,
+                    identity=info.identity,
+                )
+
+    def delete_recorded_staging(
+        self, parent_path: str, name: str, *, expected_identity: tuple[int, int, int]
+    ) -> bool:
+        """Delete one recorded staging file by its already-open handle.
+
+        The deletion is permitted only when the entry opened relative to the
+        pinned workspace still has the exact recorded name, is a regular
+        single-link non-reparse file (enforced by ``inspect_handle``), and has
+        the expected identity. ``False`` means absent or identity mismatch;
+        unsafe entries are closed errors and are never deleted.
+        """
+        parts = self._recovery_parent_parts(parent_path)
+        with self._lock, ExitStack() as stack:
+            self.verify_recovery_access()
+            parent = self._directory(parts, stack)
+            child = self._native.open_child(
+                parent, name, directory=False, write=True, missing_ok=True
+            )
+            if child is None:
+                return False
+            with child:
+                info = self._native.inspect_handle(child, expected_name=name)
+                if info.directory or info.identity != expected_identity:
+                    return False
+                self._native.discard_created(child)
+                return True
+
+    @staticmethod
+    def _recovery_scan_name_safe(name: str) -> bool:
+        """Whether a staging-like name can be represented as safe audit metadata."""
+        characters = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_. -")
+        return (
+            name.startswith(".miku-stage-")
+            and len(name) <= 255
+            and bool(name.removeprefix(".miku-stage-"))
+            and set(name) <= characters
+        )
+
+    def scan_recovery_staging(self) -> tuple[RecoveryFileEntry, ...]:
+        """Enumerate staging-like regular files below the pinned root by handle.
+
+        Traversal never follows reparse points and never reconstructs host paths.
+        Directory components must satisfy the ordinary workspace grammar. A
+        staging-like file whose name cannot be represented safely makes the scan
+        fail closed rather than being silently omitted or unsafe metadata being
+        written to audit.
+        """
+        found: list[RecoveryFileEntry] = []
+        with self._lock:
+            self.verify_recovery_access()
+
+            def walk(directory: "Handle", parts: tuple[str, ...]) -> None:
+                if len(parts) > 16:
+                    raise WorkspaceError("unsafe_entry")
+                for name in self._native.directory_names(directory, self.limits.max_entries):
+                    child = self._native.open_child(directory, name)
+                    if child is None:
+                        raise WorkspaceError("filesystem_unavailable")
+                    with child:
+                        info = self._native.inspect_handle(child, expected_name=name)
+                        if info.directory:
+                            try:
+                                valid = validate_path(name) == (name,)
+                            except WorkspaceError:
+                                valid = False
+                            if not valid:
+                                raise WorkspaceError("unsafe_entry")
+                            walk(child, parts + (name,))
+                        elif name.startswith(".miku-stage-"):
+                            if not self._recovery_scan_name_safe(name):
+                                raise WorkspaceError("unsafe_entry")
+                            found.append(
+                                RecoveryFileEntry(
+                                    parent_path="/".join(parts),
+                                    name=name,
+                                    size=info.size,
+                                    identity=info.identity,
+                                )
+                            )
+
+            walk(self._root, ())
+        return tuple(found)
 
     def _execute(
         self,

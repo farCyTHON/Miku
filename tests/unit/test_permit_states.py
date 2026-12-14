@@ -175,6 +175,7 @@ def test_revocation_rules():
     ("phase", "outcome", "permit_state"),
     [
         (X.RESERVED, AttemptOutcome.FAILED, P.FAILED),
+        (X.RESERVED, AttemptOutcome.INDETERMINATE, P.INDETERMINATE),
         (X.COMMIT_ISSUED, AttemptOutcome.COMMITTED, P.COMMITTED),
         (X.COMMIT_ISSUED, AttemptOutcome.FAILED, P.FAILED),
         (X.COMMIT_ISSUED, AttemptOutcome.INDETERMINATE, P.INDETERMINATE),
@@ -187,9 +188,8 @@ def test_legal_attempt_outcomes(phase, outcome, permit_state):
 @pytest.mark.parametrize(
     ("phase", "outcome"),
     [
-        # The rename was never issued, so success or "unknown" would be false.
+        # The rename was never issued, so success would always be false.
         (X.RESERVED, AttemptOutcome.COMMITTED),
-        (X.RESERVED, AttemptOutcome.INDETERMINATE),
         (X.DONE, AttemptOutcome.COMMITTED),
         (X.DONE, AttemptOutcome.FAILED),
     ],
