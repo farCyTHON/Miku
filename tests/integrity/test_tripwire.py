@@ -31,6 +31,9 @@ import pytest
 # The IF-1 remediation re-baselines database.py once more for the additive
 # registration of migration 0004 (strengthened cleanup-identity trigger);
 # still the same uncheckpointed M4.5 change, implementation.version stays 2.
+# The independent-audit remediation (F-01) re-baselines database.py once more
+# for the pre-write foreign-key check ordering correction; still the same
+# uncheckpointed M4.5 change, implementation.version stays 2.
 # Recompute with LF normalization when a reviewed change lands.
 EXPECTED_HASHES: dict[str, str] = {
     "src/miku/audit/chain.py": (
@@ -49,7 +52,7 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:64cd28392a59406c0419c85e05aa879f6d6caca76b58053e9fb8262c067c7590"
     ),
     "src/miku/storage/database.py": (
-        "sha256:9d3fc19b8d30ce5a5fd649f1761d53ac2898cb9515265119240401b880f51401"
+        "sha256:1b9a7370f7eb507884aac653be2efed5aed90254e4bfeb6c6d4510be59b69b49"
     ),
     "src/miku/workspace/sandbox.py": (
         "sha256:c0a0cd1a12dcb86f3395f720c467bb8d461dace426a52b34baa6e6ccac44950a"

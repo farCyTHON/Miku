@@ -1271,3 +1271,36 @@ writer with raw file access could substitute a weaker body, but that actor is
 already inside the documented trust boundary (THREAT_MODEL: the store triggers
 exist to catch implementation bugs on Miku's own write paths, not to defend
 against writers with file access).
+
+## ADR-054 — Foreign-key integrity is verified before migration writes (F-01)
+
+**Status.** Accepted — independent-audit remediation inside the uncheckpointed
+M4.5 change.
+
+**Context.** The independent M4.5 audit found that `PRAGMA foreign_key_check`
+ran only inside the post-migration schema-object verification — after migration
+transactions had already committed. A legacy store carrying referential
+corruption would therefore be migrated first and refused afterward: still
+fail-closed, but migration writes committed against a corrupt base, contrary to
+the intended ordering (and to `open_store`'s own documentation).
+
+**Decision.** `_check_foreign_keys` is extracted as a shared helper and now runs
+in the read-only pre-write verification phase — after `quick_check` and
+migration-row verification, before the audit-chain verification and any write.
+Violations refuse startup with the established
+`state_invariant_violated/schema_fk_violation`; no migration applies, no
+checkpoint is created, no audit or state write commits. The post-migration
+foreign-key check inside schema-object verification is preserved unchanged as an
+additional integrity check. `implementation.version` stays 2 (same
+uncheckpointed M4.5 change); the tripwire baseline for `storage/database.py` is
+updated in the same reviewed change.
+
+**Consequences.** `tests/storage/test_startup_integrity_regressions.py` proves
+with a realistically corrupted version-2 fixture that startup refuses and
+versions remain `[1, 2]` with no checkpoint and a byte-identical chain, and
+that a healthy version-2 store still upgrades. The canonical §14.1 startup
+ordering is corrected in the same change (F-02): state-directory validation and
+owner-only ACL verification occur in `_prepare_location` **before** the
+instance lock (the lock file itself is created inside that directory), and the
+database-file ACL is revalidated after checkpoint finalization before the store
+is returned.

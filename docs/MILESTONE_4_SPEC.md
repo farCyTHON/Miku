@@ -781,6 +781,7 @@ CREATE TABLE execution_attempts (
   target_name TEXT NOT NULL,
   staging_name TEXT NOT NULL UNIQUE,            -- recorded BEFORE the file is created
   staging_file_id TEXT,                         -- 'vol:index' hex, recorded at the commit gate
+  cleanup_staging_file_id TEXT,                   -- 'vol:index' hex, recorded by recovery with a deletion intent (14.3)
   outcome TEXT CHECK (outcome IN ('COMMITTED','FAILED','INDETERMINATE')),
   outcome_source TEXT CHECK (outcome_source IN ('live','recovery')),
   error_code TEXT,
@@ -813,6 +814,14 @@ CREATE INDEX audit_by_permit ON audit_events(permit_id);
 CREATE INDEX audit_by_approval ON audit_events(approval_id);
 ```
 
+`staging_file_id` is written **only** by the commit gate (P5) and by nothing
+else — in particular recovery never writes it. A non-null `staging_file_id`
+therefore implies that the commit gate was issued. The recovery deletion-intent
+protocol (14.3) binds the identity of the exact staging object it verified to
+the separate `cleanup_staging_file_id` instead, so a `RESERVED` attempt can
+carry a cleanup identity without implying that any commit was issued. Whenever
+both columns are non-null in one row they are equal.
+
 Triggers (sketch; the implementation must cover every case in section 7.5):
 
 ```sql
@@ -834,7 +843,62 @@ BEGIN SELECT RAISE(ABORT, 'audit_append_only'); END;
 CREATE TRIGGER audit_contiguous BEFORE INSERT ON audit_events
 WHEN NEW.seq IS NOT (SELECT coalesce(max(seq), 0) + 1 FROM audit_events)
 BEGIN SELECT RAISE(ABORT, 'audit_gap'); END;
+
+-- A new attempt never starts with a cleanup identity.
+CREATE TRIGGER attempts_cleanup_id_initial BEFORE INSERT ON execution_attempts
+WHEN NEW.cleanup_staging_file_id IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'illegal_attempt_insert'); END;
+
+-- Write-once: once established it can never change, including back to NULL.
+CREATE TRIGGER attempts_cleanup_id_write_once BEFORE UPDATE ON execution_attempts
+WHEN OLD.cleanup_staging_file_id IS NOT NULL
+  AND NEW.cleanup_staging_file_id IS NOT OLD.cleanup_staging_file_id
+BEGIN SELECT RAISE(ABORT, 'immutable_attempt_field'); END;
+
+-- It can be established only while the attempt is unfinished (RESERVED or
+-- COMMIT_ISSUED) both before and after the statement; a finished attempt never
+-- acquires a cleanup identity, and no single statement may combine the first
+-- assignment with the terminal transition.
+CREATE TRIGGER attempts_cleanup_id_unfinished_only BEFORE UPDATE ON execution_attempts
+WHEN OLD.cleanup_staging_file_id IS NULL
+  AND NEW.cleanup_staging_file_id IS NOT NULL
+  AND (OLD.phase NOT IN ('RESERVED', 'COMMIT_ISSUED')
+       OR NEW.phase NOT IN ('RESERVED', 'COMMIT_ISSUED'))
+BEGIN SELECT RAISE(ABORT, 'illegal_attempt_transition'); END;
+
+-- Whenever both identities exist they must be the same object.
+CREATE TRIGGER attempts_cleanup_id_matches_commit_gate BEFORE UPDATE ON execution_attempts
+WHEN NEW.cleanup_staging_file_id IS NOT NULL
+  AND NEW.staging_file_id IS NOT NULL
+  AND NEW.cleanup_staging_file_id IS NOT NEW.staging_file_id
+BEGIN SELECT RAISE(ABORT, 'attempt_identity_conflict'); END;
 ```
+
+Enforced cleanup-identity invariants, exactly as implemented:
+
+- An inserted row never carries a cleanup identity.
+- An established cleanup identity never changes and is never reset to NULL.
+- The first assignment of a cleanup identity is permitted only while the row
+  is unfinished (`RESERVED` or `COMMIT_ISSUED`) **both before and after the
+  statement**. A finished attempt never acquires one — not in a later
+  statement, and not in the same statement that performs the terminal
+  transition.
+- Whenever both identity columns are non-null in a row they are equal, in
+  either write order.
+
+These four triggers are part of the schema-object verification at startup: a
+store missing any required trigger fails closed as `store_schema_mismatch`.
+Migration `0003_cleanup_staging_identity.sql` adds the column and the
+triggers; it is purely additive (`ADD COLUMN` plus `CREATE TRIGGER`), rebuilds
+no table, and existing rows receive NULL — no attempt written before migration
+3 carries a cleanup identity. Migration
+`0004_strengthen_cleanup_identity.sql` drops and recreates
+`attempts_cleanup_id_unfinished_only` with the strengthened two-sided phase
+condition shown above; it touches no table and no row, so stores that already
+applied migration 3 converge to the identical final schema and the audit-chain
+identity is trivially preserved. (0003's original trigger evaluated only
+`OLD.phase`; review found the combined-statement gap, and the owner chose
+schema-level strengthening.)
 
 `pending_contents` is the only table that allows `DELETE`. Its deletion is
 permitted only when the referenced approval is terminal **and** any permit is
@@ -858,6 +922,25 @@ terminal (enforced by a trigger).
   (`store_schema_mismatch`).
 - No down-migrations. A store with a higher version than the code knows causes
   startup to fail closed.
+- Migrations must preserve audit history exactly. The audit-chain identity —
+  the pair (event count, head event hash) established by the full pre-migration
+  chain verification (12.6) — is an invariant of the migration step: inside the
+  migration transaction, after all pending scripts have applied, the full chain
+  is verified again and must have **exactly** the pre-migration identity.
+  A migration that alters, inserts into, truncates or rebuilds history
+  differently never commits; its failure rolls back the whole batch, including
+  its `schema_migrations` rows. A migration that legitimately rebuilds
+  `audit_events` by copying every row verbatim (as migration 0002 does)
+  satisfies the identity unchanged.
+- The expected identity is also written durably into
+  `store_meta['migration_audit_identity']` as `"<count>:<head>"` **inside the
+  same migration transaction**, before the scripts run. This checkpoint is the
+  restart-surviving record of the verification that must still complete; its
+  lifecycle and the fail-closed rules around it are specified in 12.6.
+- No migration may introduce a path that silently alters audit history. A
+  future migration that legitimately needs to change the chain's identity does
+  not currently exist and would require an explicit, separately reviewed
+  amendment of this section.
 
 ### 8.6 What database tampering can and cannot achieve
 
@@ -1183,6 +1266,19 @@ tamper-evident. It stays as operational diagnostics. **Durable audit is the
 `operator_login_succeeded`, `operator_login_failed`, `operator_logout`,
 `operator_session_expired`, `operator_access_denied`, `audit_verified`.
 
+`attempt_annotated` carries a closed reason from `AttemptAnnotationReason`.
+The recovery write-ahead deletion protocol (14.3) uses three of them:
+
+| Reason | Meaning — none of these is a claim that Miku deleted a file |
+|---|---|
+| `staging_deletion_intended` | Recovery verified the exact recorded staging object and durably recorded its intent to delete it, binding the object's identity to the attempt's `cleanup_staging_file_id` in the same transaction. This event states an intent only; it is written **before** any deletion. |
+| `staging_deletion_unconfirmed` | A later recovery found the recorded name absent while an intent was unfinished. The deletion may have happened (the process may have died after deleting), but it cannot be attributed to Miku, so **no deletion is claimed** and no `staging_orphan_deleted` is written. |
+| `staging_deletion_unresolved` | A later recovery found a different object, a directory, a reparse point, a multiply-linked or an uninspectable entry at the recorded name — or the workspace could not be inspected at all. Nothing was or will be deleted by recovery; the disposition is unresolved and left to the operator. |
+
+Annotations never alter a terminal outcome; they are audit evidence attached
+to one attempt. `staging_orphan_deleted` remains the only deletion-completion
+event and is written exclusively as specified in 14.3.
+
 Store-integrity failures (`quick_check`, migration mismatch, chain verification) are
 **not** durable audit events: they are reported only through diagnostics (12.6).
 
@@ -1237,6 +1333,93 @@ the denial still happens, and the audit gap is visible in diagnostics.
   The same rules apply to `quick_check` failure and migration-hash mismatch.
   Recovery is a manual operator procedure (restore a `VACUUM INTO` backup or start
   a new store); it is documented in the M4.6 runbook.
+
+#### 12.6.1 Audit-chain identity across migrations
+
+Because migration scripts execute inside the store they must not be able to
+rewrite history, startup verification is layered around the migration step:
+
+1. **Pre-migration capture.** Before any write, the full chain verification
+   runs read-only and its result — event count and head event hash — becomes
+   the *expected identity*. Because the head hash recursively covers every
+   event back to the genesis (which is bound to `store_id`), equal count and
+   head hash mean the same history.
+2. **In-transaction verification.** The migration transaction
+   (`BEGIN IMMEDIATE`) first re-reads the current count and head and requires
+   them to equal the expected identity, then records the checkpoint
+   `store_meta['migration_audit_identity'] = "<count>:<head>"` in the same
+   transaction, applies the pending scripts, and finally verifies the full
+   chain **inside the transaction**. Any mismatch — altered, inserted, missing
+   or truncated history — aborts before COMMIT: nothing of the batch persists,
+   including migration version rows.
+3. **Post-commit verification.** After COMMIT, the full chain is verified once
+   more on a fresh read-only connection and must equal the same expected
+   identity.
+4. **Checkpoint finalization.** Only after step 3 succeeds is the checkpoint
+   removed, by a conditional delete (`DELETE … WHERE key=? AND value=?`) that
+   must affect exactly one row.
+
+When no migration is pending and no checkpoint exists, the single pre-write
+full verification is unchanged and is not repeated. **When a checkpoint does
+exist — with or without pending migrations — the guard is fully active**: a
+malformed or mismatching checkpoint fails startup closed exactly as in a
+migration window (verified empirically in both configurations), and a
+checkpoint that **matches** the freshly verified chain takes the normal
+verification-and-finalization path: the conditional delete clears it and
+startup completes. A matching checkpoint is consistent with proven chain
+integrity, so finalizing it is correct; it is the state an interrupted
+class-3 retry or a completed-but-unfinalized migration leaves behind.
+
+**Failure classes and success path.** The checkpoint protocol distinguishes
+five situations; they have different durability, retry and operator semantics:
+
+| # | Situation | This start | Durable state afterwards | Later starts | Operator needed? |
+|---|---|---|---|---|---|
+| 1 | Malformed checkpoint value, or the chain's verified identity does not equal the checkpoint | Refused (`audit_chain_invalid`), nothing written, no listener | Checkpoint row **unchanged** — never modified, never silently cleared | Refuse identically and indefinitely; the failure **cannot be forgotten**, because the mismatching evidence itself persists | **Yes** — manual recovery (below) |
+| 2 | Post-commit verification finds the committed chain changed (corruption or tampering in the commit window) | Refused (`audit_chain_invalid`), nothing written, no listener | Checkpoint persists as the durable record of the identity the chain must have | Refuse identically and indefinitely; cannot be forgotten | **Yes** — manual recovery; nothing is repaired, truncated or re-verified away |
+| 3 | Checkpoint and chain are consistent, but finalization itself fails transiently (SQLite or I/O error in the deletion transaction) | Refused (`store_unavailable`), nothing written, no listener | Checkpoint persists unmodified | **Retried honestly**: each later start re-verifies the full chain against the checkpoint and, only on proof, retries finalization. Once the transient error clears, startup completes with no operator action. The checkpoint is never bypassed: the retry always includes the full proof. | No — self-resolving once the environment recovers |
+| 4 | The conditional deletion affects zero rows — the checkpoint row is missing or changed in the narrow window between this start's own verification and finalization | Refused (`audit_chain_invalid`) | Whatever the out-of-band write left | Behavior depends on the resulting state, evaluated fresh at the next start: a still-present inconsistent checkpoint is class 1; a genuinely absent checkpoint means there is nothing left to finalize, and startup proceeds **after the full chain verification that always runs regardless** | Only if the investigation warrants it — see below |
+| 5 | A checkpoint is present and **matches** the freshly verified chain — the state left by an interrupted finalization, including when no migration is pending | Proceeds | Checkpoint cleared by the conditional finalization delete | Normal operation; no checkpoint machinery engaged | No — this is the success path, not a failure |
+
+Class 4 is reachable only through a write to the store outside Miku's own
+single-instance lock (the lock prevents any second Miku process), i.e. within
+the same trust-boundary assumptions as the unkeyed chain (12.7). Its refusal is
+defense-in-depth. It is honestly noted that this narrow class cannot be made
+permanently fail-closed — if the checkpoint is gone, later starts proceed on
+the strength of the full chain verification alone — and that this is safe
+because the checkpoint is an additional guard for the migration window, never
+a substitute for verification: every startup verifies the complete chain
+read-only before any write, whether or not a checkpoint exists.
+
+**No repair.** In no failure class does startup modify audit history, truncate
+the chain, re-genesis, or rewrite or delete the checkpoint to make the error
+go away. The store files are preserved as-is for investigation.
+
+**Operator recovery.** Recovery from class 1 or 2 is a manual operator
+procedure:
+
+1. **Preserve the original artifact.** Do not start destructive steps against
+   the only copy. Copy the store files (`miku.sqlite3`, `-wal`, `-shm`) aside
+   first and investigate the copy.
+2. **Never overwrite or reinitialize in place.** Startup will not do this
+   either — it fails closed — and the operator must not bypass that by hand.
+3. **Establish provenance before deciding.** A schema-less or truncated
+   database file is not automatically worthless and not automatically
+   malicious: a zero-byte file created by an interrupted first initialization
+   of a never-used store is a different artifact from a previously used
+   database that was truncated or damaged. Determine which it is — file
+   timestamps, backup history, whether the gateway ever completed a boot —
+   before choosing a remedy. Treat the artifact as evidence until provenance
+   is established.
+4. **Remediate only through a controlled procedure:** restore a known-good
+   `VACUUM INTO` backup, or — only after determining the artifact never held
+   state worth preserving — move the artifact aside (never delete it
+   irreversibly as a first response) and start a new store. The general
+   restore procedure is documented in the M4.6 runbook.
+
+Consistent with Miku's fail-closed design, the operator workflow never
+includes editing the database to satisfy a check.
+
 - On demand through `GET /audit/verify`.
 
 ### 12.7 Tamper evidence: options
@@ -1354,9 +1537,44 @@ auto-approving class may be added under `src/`.** Do not weaken existing asserti
 ## 14. Crash recovery strategy
 
 ### 14.1 When it runs
-At startup, after the single-instance lock, `quick_check`, migrations, audit-chain
-verification, workspace-instance check and fingerprint verification, and **before**
-either listener accepts connections.
+At startup, in exactly this order:
+
+1. **State-directory validation and protection.** The state-directory path is
+   validated as a safe, local NTFS directory (and created with a private DACL
+   if missing), and its owner-only ACL is verified — **before the instance
+   lock is acquired**, because the lock file and the database are themselves
+   created inside this directory: nothing may be written into a location whose
+   ownership and type have not been verified.
+2. The single-instance lock is acquired.
+3. Read-only storage verification: `quick_check`, applied-migration checksum
+   verification, foreign-key check, and the full pre-write audit-chain
+   verification, including comparison against any durable migration checkpoint
+   (12.6.1). The foreign-key check runs here, read-only, before any migration
+   transaction or other write: a store with referential violations is refused
+   before any migration, checkpoint, audit or state write can commit against it.
+4. Migration execution, if any migrations are pending, **with audit-chain
+   identity preservation (12.6.1)**: identity re-read, durable checkpoint write,
+   script application and in-transaction full verification in one transaction.
+5. Post-migration audit-chain verification, read-only, against the same
+   expected identity.
+6. **Schema-object verification**: required triggers present, exact
+   state-machine edge-table contents, foreign-key consistency — after the
+   post-migration chain verification and before any workspace check. This is
+   an additional integrity check; the pre-write foreign-key check in step 3 is
+   the one that protects migration writes.
+7. Checkpoint finalization (12.6.1), then database-file ACL revalidation: the
+   database file's owner-only ACL is verified once more before the store is
+   returned. (The state directory's ACL was already verified in step 1; no
+   further directory revalidation exists.)
+8. Workspace-instance verification and tool fingerprint verification, then
+   creation of the new boot row.
+9. Recovery (14.2/14.3).
+10. Application composition.
+11. Only then do the listeners start accepting connections.
+
+A failure of any step prevents both listeners and exits non-zero. Recovery
+never runs against an unverified store, and no listener ever accepts a
+connection before recovery completes.
 
 ### 14.2 Flow
 
@@ -1375,35 +1593,193 @@ flowchart TD
     FP -- yes --> B[new boot row, prior boot with ended_at NULL ⇒ recovery_started]
     B --> C1[ISSUED permits → REVOKED boot_changed]
     C1 --> C2[PENDING approvals → CANCELLED boot_changed]
-    C2 --> R{for each REDEEMING attempt}
-    R -- phase RESERVED --> F1[open staging_name in parent by handle, if present and safe: delete by handle] --> FAIL[FAILED source=recovery]
-    R -- phase COMMIT_ISSUED --> T{target entry identity == staging_file_id?}
-    T -- yes --> COM[COMMITTED source=recovery]
+    C2 --> R{for each unfinished attempt}
+    R -- durable deletion intent exists --> RI{object at recorded name == cleanup identity?}
+    RI -- same object --> RD[delete by handle under the existing intent, no second intent]
+    RD -- deletion observed --> RF1["Permit: REDEEMING→FAILED<br>Attempt: phase=DONE, outcome=FAILED, outcome_source=recovery<br>evidence: execution_failed + staging_orphan_deleted"]
+    RD -- deletion fails --> RF2["Permit: REDEEMING→FAILED<br>Attempt: phase=DONE, outcome=FAILED, outcome_source=recovery<br>evidence: execution_failed + annotated staging_cleanup_failed"]
+    RI -- absent --> RU["Permit: REDEEMING→FAILED<br>Attempt: DONE/FAILED/recovery<br>evidence: execution_failed + annotated staging_deletion_unconfirmed — no deletion claimed"]
+    RI -- different, reparse, multi-link or uninspectable --> RX["Permit: REDEEMING→FAILED<br>Attempt: DONE/FAILED/recovery<br>evidence: execution_failed + annotated staging_deletion_unresolved — never deleted"]
+    R -- phase RESERVED, no intent --> F1{staging entry present and safe?}
+    F1 -- yes --> W1["TX1: commit intent + cleanup identity"] --> D1{deletion observed?}
+    D1 -- yes --> FAIL["Permit: REDEEMING→FAILED<br>Attempt: phase=DONE, outcome=FAILED, outcome_source=recovery<br>evidence: execution_failed + staging_orphan_deleted"]
+    D1 -- no --> FAILF["Permit: REDEEMING→FAILED<br>Attempt: DONE/FAILED/recovery<br>evidence: execution_failed + annotated staging_cleanup_failed — object remains, no completion claimed"]
+    F1 -- no entry at all --> FAILN["Permit: REDEEMING→FAILED<br>Attempt: DONE/FAILED/recovery<br>evidence: execution_failed only"]
+    F1 -- unsafe or uninspectable entry --> FAILU["Permit: REDEEMING→FAILED<br>Attempt: DONE/FAILED/recovery<br>evidence: execution_failed + annotated unsafe_staging_entry — never deleted"]
+    R -- phase COMMIT_ISSUED, no intent --> T{target entry identity == staging_file_id?}
+    T -- yes --> COM["Permit: REDEEMING→COMMITTED<br>Attempt: phase=DONE, outcome=COMMITTED, outcome_source=recovery"]
     T -- no --> SG{staging entry identity == staging_file_id?}
-    SG -- yes --> D[delete staging by handle] --> FAIL
-    SG -- no --> IND[INDETERMINATE]
-    FAIL --> N[next]
+    SG -- yes --> W2["TX1: commit intent + cleanup identity"] --> D1
+    SG -- no --> IND["Permit: REDEEMING→INDETERMINATE<br>Attempt: phase=DONE, outcome=INDETERMINATE, outcome_source=recovery"]
+    RF1 --> N[next]
+    RF2 --> N
+    RU --> N
+    RX --> N
+    FAIL --> N
+    FAILF --> N
+    FAILN --> N
+    FAILU --> N
     COM --> N
     IND --> N
     N --> O[scan workspace for unknown .miku-stage-* : audit staging_orphan_found, do NOT delete]
     O --> SV[serve]
 ```
 
+The diagram classifies outcomes; **the per-case matrix in 14.3 is
+authoritative** for the filesystem-action, audit-evidence and
+startup-continuation columns of every branch, including the scan-fail-closed
+interaction that a diagram node cannot express. Every terminal node carries
+both state machines explicitly — the **permit** state transition and the
+**attempt** phase/outcome — because they are distinct machines that happen to
+advance in the same transaction.
+
 ### 14.3 Rules
 - All filesystem probes use the existing handle-relative primitives (`open_child`,
   `inspect_handle`) from the pinned root and recorded `parent_path`. Paths are never
   reconstructed as strings for `os` calls.
-- A recovery deletion is performed only on an entry whose name equals the recorded
-  `staging_name` **and** that is not a reparse point, has one link, and is a file.
-  It uses `discard_created`-style delete-by-handle. Anything else is reported,
-  not deleted.
-- Each attempt is resolved in its own transaction with its audit event.
-- **No recovery path issues a write, a rename, or any re-execution.**
+- **Transactions.** Every durable recovery transition or annotation is committed
+  atomically with its corresponding audit evidence: no state change is ever
+  durable without its audit event, and no audit event without its state change.
+  The deletion protocol intentionally uses **separate** transactions in a fixed
+  order — the deletion-intent transaction commits before any filesystem
+  deletion, and the finalization transaction (outcome plus completion or
+  annotation evidence) commits after it — because the durable intent must
+  survive a crash that happens during or after the deletion itself.
+- **No re-execution.** Recovery never re-executes a protected tool operation,
+  never writes new target-file content, and never issues another rename. The
+  only things recovery may do are the explicitly specified ones: database state
+  updates (attempt finalization, permit and approval transitions), audit
+  appends, and verified staging-file deletions under the write-ahead protocol
+  below. A `COMMITTED` outcome is only ever *recognized* from pre-crash
+  evidence, never produced by recovery.
 - Unknown `.miku-stage-*` files (not linked to an attempt) are reported, not deleted.
   This matches **[FACT]** ARCHITECTURE "cleanup after a crash is a trusted operator
   task".
 - If the workspace cannot be opened during recovery, every `REDEEMING` attempt goes
   to `INDETERMINATE`, and startup fails closed.
+
+**Write-ahead deletion.** A recovery deletion of a recorded staging file is a
+four-step protocol; the ordering is a security requirement:
+
+1. **Verify the exact object.** Using only handle-relative operations from the
+   pinned root: the entry at the recorded `parent_path` must have exactly the
+   recorded `staging_name`, be a regular file, not a reparse point, and have
+   exactly one link. For a `COMMIT_ISSUED` attempt its identity must equal the
+   commit-gate `staging_file_id` (which simultaneously proves that Miku's
+   rename did not happen). For a `RESERVED` attempt no recorded identity
+   exists yet; the exact-name file-type verification is all that is possible,
+   and step 2 captures the identity of whatever object passed it.
+2. **Commit the intent.** `record_staging_deletion_intent` commits, in one
+   transaction: the `attempt_annotated` event with reason
+   `staging_deletion_intended`, and the verified object's identity in the
+   attempt's `cleanup_staging_file_id` (never in `staging_file_id`). If this
+   transaction fails for any reason, **nothing is deleted** and startup fails
+   closed. The attempt and permit states are unchanged by this step.
+3. **Delete by handle.** Only now is the object deleted, by
+   `delete_recorded_staging`, which re-verifies name, file type, reparse
+   status, link count and identity on the open handle before unlinking. There
+   is no path-based deletion fallback anywhere. If deletion fails or is
+   impossible, the attempt is finalized `FAILED` with the
+   `staging_cleanup_failed` annotation; no deletion is claimed, and startup
+   continues — reporting, not refusal, is the specified behavior for an object
+   that cannot be cleaned, while genuinely unsafe entries still fail the
+   workspace scan (and therefore startup) closed.
+4. **Commit completion.** The attempt's outcome and its audit events commit in
+   one transaction. `staging_orphan_deleted` is written **only** when this
+   process observed its own delete in step 3 succeed. If this transaction
+   fails, startup fails closed with the durable intent still in place.
+
+**Reconciliation of an interrupted intent.** A later recovery that finds an
+unfinished attempt carrying a `staging_deletion_intended` annotation reconciles
+it **before** identity classification. Two distinct questions must not be
+conflated:
+
+- *The attempt's write outcome* — did Miku's rename happen? The durable intent
+  already proves the exact recorded staging object existed with the recorded
+  identity after the writer died, so **whenever the workspace can be
+  inspected** the outcome is `FAILED` (`recovery_no_rename`), never
+  `INDETERMINATE`. When the workspace **cannot** be inspected, nothing can be
+  proven and the existing specification rule applies unchanged: the attempt is
+  `INDETERMINATE`.
+- *Whether startup may continue* — an orthogonal decision. Workspace
+  unavailability always fails startup closed (`RecoveryError`, no listeners),
+  regardless of how attempts are classified. A failure of the workspace scan
+  after attempts have been finalized also fails startup closed; the outcomes
+  already committed stay committed — fail-closed concerns the listeners, not a
+  revision of finished history.
+
+Only the staging disposition is resolved under the identity bound by the
+intent — never a freshly inspected assumption:
+
+| Object at the recorded name | Attempt outcome | Action | Recorded evidence |
+|---|---|---|---|
+| Same identity as `cleanup_staging_file_id` | `FAILED` | Deleted by handle now, **without a second intent** — the existing intent already covers exactly this object | `staging_orphan_deleted` |
+| Absent | `FAILED` | Nothing | `staging_deletion_unconfirmed`; **no** `staging_orphan_deleted` — absence is not attributable to Miku |
+| Different identity, reparse point, directory, multiply-linked, or uninspectable entry | `FAILED` | Nothing is ever deleted | `staging_deletion_unresolved` |
+| Workspace unavailable (whole batch, before any inspection) | `INDETERMINATE` | Nothing | `staging_deletion_unresolved` when an intent exists; startup fails closed |
+
+Repeated recovery never writes a second intent, never changes either recorded
+identity, and never duplicates a completion event; terminal attempts are never
+revisited.
+
+**Crash-boundary semantics.** Because NTFS and SQLite cannot commit atomically
+together, the protocol defines honesty at every interruption point:
+
+| Interruption point | Durable state | Next startup |
+|---|---|---|
+| Before the intent transaction commits (including a process crash inside it) | No intent, no cleanup identity, file intact — the partial transaction rolls back | Ordinary first-pass recovery; it is as if the intent never existed |
+| After intent commit, before the delete | Intent and identity durable, file intact | Reconciliation deletes the same object under the existing intent and records completion |
+| After the delete was observed, before or during the completion commit (including completion-audit failure) | Intent durable, file gone or deletion otherwise unproven | Reconciliation records `staging_deletion_unconfirmed` — the deletion is **not** claimed, because it cannot be attributed |
+| After completion commits | Terminal, fully evidenced | Nothing further happens |
+
+This is the protocol's stated limit, not a defect: it guarantees that no
+deletion ever happens without a prior durable intent and that no deletion is
+ever claimed without the executing process having observed it, but a crash in
+the narrow window between the two leaves the deletion recorded only as
+unconfirmed.
+
+**Substituted objects.** A replacement file, directory, junction or other
+reparse point, hard-linked file, or uninspectable entry at a recorded staging
+name is never deleted and never followed, in first-pass recovery and in
+reconciliation alike; the parent directory, the workspace and any outside
+target remain untouched, and the evidence recorded is the appropriate
+unresolved/unsafe annotation. This follows from the verification rules above,
+not from any judgment call at runtime.
+
+**Complete per-case outcomes.** Every case below is the tested behavior of the
+implementation. Permit states and attempt outcomes are separate machines
+advanced in the same finalization transaction; `outcome_source` is always
+`recovery` and the `FAILED` error code is always `recovery_no_rename`. The
+startup column refers to the whole boot: any case can still be followed by a
+fail-closed workspace scan when a genuinely unsafe entry exists in the
+workspace (verified for directory and junction substitution — the scan then
+raises `WORKSPACE_UNAVAILABLE` and no listener starts, with the already
+committed outcomes left untouched).
+
+| # | Case | Permit | Attempt | Audit evidence | Filesystem action | Startup |
+|---|---|---|---|---|---|---|
+| 1 | `RESERVED`, no staging entry present | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` | none | continues |
+| 2 | Safe staging object present (first pass), deletion observed | `REDEEMING→FAILED` | `DONE`/`FAILED` | `annotated staging_deletion_intended` + `execution_failed` + `staging_orphan_deleted` | object verified, intent committed, then deleted by handle | continues |
+| 3 | Safe staging object present (first pass), deletion operation fails | `REDEEMING→FAILED` | `DONE`/`FAILED` | `annotated staging_deletion_intended` + `annotated staging_cleanup_failed` + `execution_failed`; **no** completion event | object remains untouched | continues |
+| 4 | Unsafe or uninspectable entry at the staging name (first pass): `RESERVED` | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` + `annotated unsafe_staging_entry`; no intent is written | never deleted, never followed | outcome commits; scan then fails closed if the entry is scan-unsafe (verified for directory/junction) — no listeners |
+| 5 | `COMMIT_ISSUED`, target identity == `staging_file_id` | `REDEEMING→COMMITTED` | `DONE`/`COMMITTED` | `execution_committed` | none — the pre-crash rename is *recognized*, never re-performed | continues |
+| 6a | `COMMIT_ISSUED`, target mismatch/absent, staging identity == `staging_file_id`, deletion observed | `REDEEMING→FAILED` | `DONE`/`FAILED` | `annotated staging_deletion_intended` + `execution_failed` + `staging_orphan_deleted` | object verified, intent committed, then deleted by handle — outcome is `FAILED` regardless, because the intact staging object proves Miku's rename never happened | continues |
+| 6b | `COMMIT_ISSUED`, target mismatch/absent, staging identity == `staging_file_id`, deletion operation fails | `REDEEMING→FAILED` | `DONE`/`FAILED` | `annotated staging_deletion_intended` + `annotated staging_cleanup_failed` + `execution_failed`; **no** completion event | object remains untouched | continues |
+| 7 | `COMMIT_ISSUED`, neither target nor staging matches, both inspectable | `REDEEMING→INDETERMINATE` | `DONE`/`INDETERMINATE` | `execution_indeterminate` | none | continues |
+| 8 | `COMMIT_ISSUED`, target or staging uninspectable | `REDEEMING→INDETERMINATE` | `DONE`/`INDETERMINATE` | `execution_indeterminate` + `annotated target_uninspected`/`staging_uninspected` | none | outcome commits; scan caveat as row 4 applies |
+| 9 | Interrupted intent, same object present, deletion observed | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` + `staging_orphan_deleted`; **no second intent** | object deleted by handle under the existing intent | continues |
+| 10 | Interrupted intent, same object present, deletion fails | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` + `annotated staging_cleanup_failed`; no completion event | object remains | continues |
+| 11 | Interrupted intent, recorded name absent | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` + `annotated staging_deletion_unconfirmed`; **no** completion claim — absence is not attributable to Miku | none | continues |
+| 12 | Interrupted intent, different/reparse/multi-link/uninspectable entry at the name | `REDEEMING→FAILED` | `DONE`/`FAILED` | `execution_failed` + `annotated staging_deletion_unresolved` | never deleted, never followed | outcome commits; scan caveat as row 4 applies |
+| 13 | Workspace cannot be inspected at all (whole batch, before any per-attempt work) | `REDEEMING→INDETERMINATE` for every unfinished attempt | `DONE`/`INDETERMINATE` | `execution_indeterminate`; plus `annotated staging_deletion_unresolved` **only** for intent-carrying attempts | none | **fails closed** — `RecoveryError`, no listeners |
+
+`staging_cleanup_failed` appears for both first-pass (row 3) and
+interrupted-intent (row 10) deletions; in both it means the verified deletion
+operation itself did not succeed, no completion is claimed, and startup
+reporting — not refusal — is the specified behavior for that attempt, while
+genuinely unsafe entries still fail the scan closed. Unknown staging orphans
+(no recorded attempt) are never in this matrix at all: they are reported, not
+deleted, by the unchanged orphan-scan rule.
 
 ### 14.4 Identity-based reconciliation: assumptions and limits
 - **[FACT]** `inspect_handle` returns `identity = (volume serial, nFileIndexHigh,

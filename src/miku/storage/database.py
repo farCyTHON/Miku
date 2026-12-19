@@ -454,6 +454,14 @@ def _verify_schema_objects(conn: sqlite3.Connection) -> None:
             raise StoreError(
                 StoreFailure.STORE_SCHEMA_MISMATCH, StoreErrorDetail.SCHEMA_EDGE_MISMATCH
             )
+    _check_foreign_keys(conn)
+
+
+def _check_foreign_keys(conn: sqlite3.Connection) -> None:
+    """Fail closed on any foreign-key violation. Runs in the read-only
+    pre-write verification before any migration transaction, and again in the
+    post-migration schema-object verification as an additional integrity check.
+    """
     try:
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     except sqlite3.Error:
@@ -546,6 +554,12 @@ def open_store(state_dir: Path, *, clock: Callable[[], int] | None = None) -> St
                 try:
                     if _has_user_schema(ro):
                         applied = _verify_quick_and_migrations(ro)
+                        # Foreign-key integrity is established read-only BEFORE
+                        # any migration transaction or other write: violations
+                        # in the existing store refuse startup here, so no
+                        # migration, checkpoint or audit write ever commits
+                        # against a corrupt base (F-01).
+                        _check_foreign_keys(ro)
                         expected = _chain_identity(audit_chain.verify_chain(ro))
                         # An earlier start committed a migration batch but never
                         # finished verifying it: the chain must still have the

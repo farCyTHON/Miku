@@ -53,6 +53,31 @@ Prevent an MCP caller from causing a protected tool side effect unless the reque
   parent permissions. Untrusted callers cannot run arbitrary code or independently
   mutate that directory. Model inputs are untrusted; the host/control-plane code
   and test-fixture composition are trusted.
+- *Layered store protection and its limits.* The state directory's owner-only
+  ACL protects the store against **ordinary, non-privileged processes running
+  as other Windows user accounts** on the same machine. It provides **no
+  isolation against processes already running as the same user**, and **no
+  isolation against privileged administrative or SYSTEM access**, which can
+  read and write any file regardless of ACLs: any such process can open the
+  database file directly, bypassing every in-process control — and Miku is not
+  an OS sandbox and does not claim to be one (the unkeyed audit chain
+  explicitly does not defend against a writer with file access, spec 12.7).
+  One concrete consequence of
+  that boundary has been verified and is documented for accuracy: the store's
+  write-once, append-only and state-machine triggers fire for `INSERT`,
+  `UPDATE` and `DELETE`, but not for the implicit delete inside SQLite's
+  `INSERT OR REPLACE`/`REPLACE INTO` when `recursive_triggers` is off (the
+  production setting), so a raw SQL writer can *erase* row state that way.
+  Erasure — not forgery: the INSERT side of REPLACE does fire the INSERT
+  triggers, so identities and terminal states cannot be fabricated, and any
+  audit-chain damage is detected at the next startup, which fails closed. This
+  exposure has existed since M4.1 and is unchanged by M4.5. It is **not** a
+  production execution vulnerability: it is unreachable from the MCP or
+  control planes (all database access is parameterized repository code, none
+  of which uses REPLACE) and reachable only by an actor already inside the
+  trust boundary described above, who gains nothing they could not do by
+  editing the file directly. The triggers' actual purpose — catching
+  implementation bugs on the repository's own write paths — is unaffected.
 
 ## Milestone 1 evidence and remaining limits
 
