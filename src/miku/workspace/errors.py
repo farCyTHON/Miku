@@ -15,6 +15,14 @@ FailureCode = Literal[
     "policy_denied",
     "policy_error",
     "execution_timeout",
+    "approval_required",
+    "approval_queue_full",
+    "permit_unavailable",
+    "operation_in_progress",
+    "revoke_too_late",
+    "store_unavailable",
+    "audit_unavailable",
+    "execution_outcome_unknown",
 ]
 
 

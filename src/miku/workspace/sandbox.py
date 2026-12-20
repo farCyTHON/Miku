@@ -14,6 +14,7 @@ from miku.workspace.models import (
     FileContent,
     FileEntry,
     FileListing,
+    RecoveryFileEntry,
     ToolResult,
     WorkspaceLimits,
     WriteReceipt,
@@ -68,6 +69,18 @@ class RestrictedWorkspace:
             self._handles.close()
             raise
 
+    @property
+    def root_identity(self) -> tuple[int, int, int]:
+        """The pinned root directory's filesystem identity, captured at open time.
+
+        Read-only trusted input for startup integrity verification (M4.2): the
+        ``(volume serial, file index high, file index low)`` tuple obtained from
+        the pinned handle when the workspace was opened. This is the same
+        immutable value ``_execute`` re-verifies on every operation; exposing it
+        performs no filesystem access and grants no mutable state access.
+        """
+        return self._identity
+
     def __enter__(self) -> Self:
         return self
 
@@ -91,14 +104,160 @@ class RestrictedWorkspace:
                 raise WorkspaceError("unsafe_entry")
         return parent
 
+    @staticmethod
+    def _recovery_parent_parts(parent_path: str) -> tuple[str, ...]:
+        """Validate a durable workspace-relative parent path before handle traversal."""
+        if type(parent_path) is not str or len(parent_path) > 1024:
+            raise WorkspaceError("invalid_path")
+        if parent_path == "":
+            return ()
+        parts = tuple(parent_path.split("/"))
+        if len(parts) > 16:
+            raise WorkspaceError("invalid_path")
+        for part in parts:
+            try:
+                if validate_path(part) != (part,):
+                    raise WorkspaceError("invalid_path")
+            except WorkspaceError:
+                raise WorkspaceError("invalid_path") from None
+        return parts
+
+    def verify_recovery_access(self) -> None:
+        """Prove that the pinned root is still the verified directory for recovery."""
+        with self._lock:
+            if self._closed:
+                raise WorkspaceError("workspace_closed")
+            info = self._native.inspect_handle(self._root)
+            if info.identity != self._identity or not info.directory:
+                raise WorkspaceError("unsafe_entry")
+
+    def inspect_recovery_file(self, parent_path: str, name: str) -> RecoveryFileEntry | None:
+        """Inspect one recorded workspace file by handle without modifying it.
+
+        This is intentionally narrower than a filesystem API: the parent is a
+        validated workspace-relative path, the child is exactly one non-directory
+        name, and all traversal starts at the pinned root handle. ``None`` means
+        the named entry is absent; unsafe or inaccessible entries raise the
+        workspace's closed errors.
+        """
+        parts = self._recovery_parent_parts(parent_path)
+        with self._lock, ExitStack() as stack:
+            self.verify_recovery_access()
+            parent = self._directory(parts, stack)
+            child = self._native.open_child(parent, name, directory=False, missing_ok=True)
+            if child is None:
+                return None
+            with child:
+                info = self._native.inspect_handle(child, expected_name=name)
+                if info.directory:
+                    raise WorkspaceError("unsafe_entry")
+                return RecoveryFileEntry(
+                    parent_path=parent_path,
+                    name=name,
+                    size=info.size,
+                    identity=info.identity,
+                )
+
+    def delete_recorded_staging(
+        self, parent_path: str, name: str, *, expected_identity: tuple[int, int, int]
+    ) -> bool:
+        """Delete one recorded staging file by its already-open handle.
+
+        The deletion is permitted only when the entry opened relative to the
+        pinned workspace still has the exact recorded name, is a regular
+        single-link non-reparse file (enforced by ``inspect_handle``), and has
+        the expected identity. ``False`` means absent or identity mismatch;
+        unsafe entries are closed errors and are never deleted.
+        """
+        parts = self._recovery_parent_parts(parent_path)
+        with self._lock, ExitStack() as stack:
+            self.verify_recovery_access()
+            parent = self._directory(parts, stack)
+            child = self._native.open_child(
+                parent, name, directory=False, write=True, missing_ok=True
+            )
+            if child is None:
+                return False
+            with child:
+                info = self._native.inspect_handle(child, expected_name=name)
+                if info.directory or info.identity != expected_identity:
+                    return False
+                self._native.discard_created(child)
+                return True
+
+    @staticmethod
+    def _recovery_scan_name_safe(name: str) -> bool:
+        """Whether a staging-like name can be represented as safe audit metadata."""
+        characters = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_. -")
+        return (
+            name.startswith(".miku-stage-")
+            and len(name) <= 255
+            and bool(name.removeprefix(".miku-stage-"))
+            and set(name) <= characters
+        )
+
+    def scan_recovery_staging(self) -> tuple[RecoveryFileEntry, ...]:
+        """Enumerate staging-like regular files below the pinned root by handle.
+
+        Traversal never follows reparse points and never reconstructs host paths.
+        Directory components must satisfy the ordinary workspace grammar. A
+        staging-like file whose name cannot be represented safely makes the scan
+        fail closed rather than being silently omitted or unsafe metadata being
+        written to audit.
+        """
+        found: list[RecoveryFileEntry] = []
+        with self._lock:
+            self.verify_recovery_access()
+
+            def walk(directory: "Handle", parts: tuple[str, ...]) -> None:
+                if len(parts) > 16:
+                    raise WorkspaceError("unsafe_entry")
+                for name in self._native.directory_names(directory, self.limits.max_entries):
+                    child = self._native.open_child(directory, name)
+                    if child is None:
+                        raise WorkspaceError("filesystem_unavailable")
+                    with child:
+                        info = self._native.inspect_handle(child, expected_name=name)
+                        if info.directory:
+                            try:
+                                valid = validate_path(name) == (name,)
+                            except WorkspaceError:
+                                valid = False
+                            if not valid:
+                                raise WorkspaceError("unsafe_entry")
+                            walk(child, parts + (name,))
+                        elif name.startswith(".miku-stage-"):
+                            if not self._recovery_scan_name_safe(name):
+                                raise WorkspaceError("unsafe_entry")
+                            found.append(
+                                RecoveryFileEntry(
+                                    parent_path="/".join(parts),
+                                    name=name,
+                                    size=info.size,
+                                    identity=info.identity,
+                                )
+                            )
+
+            walk(self._root, ())
+        return tuple(found)
+
     def _execute(
         self,
         request: ToolRequest,
         parts: tuple[str, ...],
         content: bytes | None,
         authorize: Callable[[], None],
+        *,
+        staging_name: str | None = None,
+        commit_gate: "Callable[[tuple[int, int, int]], None] | None" = None,
     ) -> ToolResult:
-        """Called only by ToolExecutor; authorize again after handles are checked."""
+        """Called only by ToolExecutor; authorize again after handles are checked.
+
+        For permit-gated writes (M4.4) the executor supplies the staging name
+        recorded in the execution-attempt row and the commit-gate callback;
+        the workspace never generates a second name and never learns what a
+        permit is beyond the callback it must invoke before the rename.
+        """
         with self._lock, ExitStack() as stack:
             if self._closed:
                 raise WorkspaceError("workspace_closed")
@@ -137,7 +296,14 @@ class RestrictedWorkspace:
             if write:
                 if content is None:
                     raise WorkspaceError("invalid_content")
-                return self._write_file(parent, parts[-1], handle, content)
+                return self._write_file(
+                    parent,
+                    parts[-1],
+                    handle,
+                    content,
+                    staging_name=staging_name,
+                    commit_gate=commit_gate,
+                )
             if handle is None:
                 raise WorkspaceError("filesystem_unavailable")
             return self._read_file(handle, info.size)
@@ -168,9 +334,25 @@ class RestrictedWorkspace:
             raise WorkspaceError("invalid_content") from None
 
     def _write_file(
-        self, parent: "Handle", name: str, handle: "Handle | None", content: bytes
+        self,
+        parent: "Handle",
+        name: str,
+        handle: "Handle | None",
+        content: bytes,
+        *,
+        staging_name: str | None = None,
+        commit_gate: "Callable[[tuple[int, int, int]], None] | None" = None,
     ) -> WriteReceipt:
-        staging_name = ".miku-stage-" + secrets.token_hex(32) + ".tmp"
+        """Stage exact bytes, pass the commit gate, then rename exactly once.
+
+        The rename is the point of no return: afterwards the handle refers to
+        the committed target, so the discard-by-handle cleanup path must never
+        run. Post-rename verification proves the committed identity equals the
+        identity recorded at the commit gate; any verification failure means
+        the outcome cannot be proven, never an ordinary failure.
+        """
+        if staging_name is None:
+            staging_name = ".miku-stage-" + secrets.token_hex(32) + ".tmp"
         created = self._native.open_child(
             parent, staging_name, directory=False, write=True, create=True
         )
@@ -187,6 +369,11 @@ class RestrictedWorkspace:
                     raise WorkspaceError("unsafe_entry")
                 if not self._native.inspect_handle(parent).directory:
                     raise WorkspaceError("unsafe_entry")
+                staged_identity = info.identity
+                if commit_gate is not None:
+                    # The durable COMMIT_ISSUED record must commit inside this
+                    # callback, before the rename below can happen (spec 9.2).
+                    commit_gate(staged_identity)
                 if handle is not None:
                     # Replacement cannot occur while our old exclusive handle is open.
                     # The following rename never follows a substituted destination link.
@@ -195,4 +382,12 @@ class RestrictedWorkspace:
             except BaseException:
                 self._native.discard_created(created)
                 raise
+            # The rename committed: the handle now refers to the target. Nothing
+            # past this line may discard, and nothing here may be re-executed.
+            try:
+                renamed = self._native.inspect_handle(created, expected_name=name)
+            except WorkspaceError:
+                raise WorkspaceError("execution_outcome_unknown") from None
+            if renamed.directory or renamed.identity != staged_identity:
+                raise WorkspaceError("execution_outcome_unknown")
         return WriteReceipt(bytes_written=len(content))

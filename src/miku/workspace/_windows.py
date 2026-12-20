@@ -308,8 +308,13 @@ def open_child(
         None,
     )  # OBJ_CASE_INSENSITIVE, followed by exact stored-name validation.
     access = _READ_ATTRIBUTES | _SYNCHRONIZE
-    if directory is not None:
-        access |= _READ_DATA
+    # 0x0001 is FILE_READ_DATA on files and FILE_LIST_DIRECTORY on directories —
+    # one bit with type-appropriate meaning. Untyped opens (directory=None) must
+    # request it too: the recovery staging scan inspects first and can only
+    # enumerate a child that turns out to be a directory when the handle was
+    # opened with list access. Without it every workspace containing an ordinary
+    # subdirectory made startup recovery fail closed forever (M4.7.2 defect).
+    access |= _READ_DATA
     if write:
         access |= _WRITE_DATA | _DELETE
     options = _OPEN_REPARSE | _SYNC_IO

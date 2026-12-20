@@ -1,0 +1,354 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Miku Write-Approval Workflow \u2014 TARGET DESIGN, NOT ENABLED IN CURRENT PRODUCTION RUNTIME",
+    "output": "docs/architecture/miku-future-write-approval.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/farCyTHON/Miku",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "1e99551165497050dc40717340634849ccaf2005"
+    }
+  },
+  "lanes": [
+    {
+      "id": "agent",
+      "label": "AI Agent"
+    },
+    {
+      "id": "gateway",
+      "label": "Miku Gateway"
+    },
+    {
+      "id": "operator",
+      "label": "Human Operator"
+    },
+    {
+      "id": "evidence",
+      "label": "Workspace, State and Audit",
+      "variant": "exception"
+    }
+  ],
+  "phases": [
+    {
+      "id": "request",
+      "label": "Request",
+      "fromCol": 0,
+      "toCol": 1
+    },
+    {
+      "id": "approval",
+      "label": "Human approval",
+      "fromCol": 2,
+      "toCol": 2,
+      "variant": "emphasis"
+    },
+    {
+      "id": "redemption",
+      "label": "Redemption + write",
+      "fromCol": 3,
+      "toCol": 5,
+      "variant": "dashed"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "agent_req",
+      "lane": "agent",
+      "col": 0,
+      "type": "external",
+      "label": "write_file request",
+      "sublabel": "exact path + content",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 302,
+          "end_line": 307,
+          "label": "write_file tool"
+        }
+      ]
+    },
+    {
+      "id": "eval",
+      "lane": "gateway",
+      "col": 1,
+      "type": "security",
+      "label": "Policy evaluation",
+      "sublabel": "authenticate + policy",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 120,
+          "end_line": 135,
+          "label": "evaluate"
+        }
+      ]
+    },
+    {
+      "id": "denied",
+      "lane": "gateway",
+      "col": 1,
+      "type": "security",
+      "label": "Closed denial",
+      "sublabel": "deny \u2014 no filesystem access",
+      "width": 140,
+      "yOffset": 96,
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 131,
+          "end_line": 138,
+          "label": "closed denial"
+        }
+      ]
+    },
+    {
+      "id": "approval_needed",
+      "lane": "gateway",
+      "col": 2,
+      "type": "security",
+      "label": "Approval required",
+      "sublabel": "approval_id returned",
+      "tag": "Allow alone is never authority",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 270,
+          "end_line": 291,
+          "label": "admit write"
+        },
+        {
+          "path": "src/miku/authorization/permits.py",
+          "line": 470,
+          "end_line": 480,
+          "label": "lookup + reserve"
+        }
+      ]
+    },
+    {
+      "id": "human_review",
+      "lane": "operator",
+      "col": 2,
+      "type": "security",
+      "label": "Human approval",
+      "sublabel": "reviews exact request",
+      "tag": "approval TTL 240 s",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/domain/permits.py",
+          "line": 53,
+          "end_line": 56,
+          "label": "TTL constants"
+        }
+      ]
+    },
+    {
+      "id": "repeat_req",
+      "lane": "agent",
+      "col": 3,
+      "type": "external",
+      "label": "Identical repeat",
+      "sublabel": "same call, same session",
+      "width": 140
+    },
+    {
+      "id": "permit",
+      "lane": "gateway",
+      "col": 3,
+      "type": "security",
+      "label": "Short-lived permit",
+      "sublabel": "single-use, exact request",
+      "tag": "permit TTL 120 s",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/domain/permits.py",
+          "line": 53,
+          "end_line": 56,
+          "label": "TTL constants"
+        },
+        {
+          "path": "src/miku/authorization/permits.py",
+          "line": 543,
+          "end_line": 560,
+          "label": "redemption"
+        }
+      ]
+    },
+    {
+      "id": "write",
+      "lane": "gateway",
+      "col": 4,
+      "type": "backend",
+      "label": "Two-phase write",
+      "sublabel": "staging, gate, rename",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 293,
+          "end_line": 320,
+          "label": "two-phase write"
+        }
+      ]
+    },
+    {
+      "id": "workspace",
+      "lane": "evidence",
+      "col": 4,
+      "type": "backend",
+      "label": "Restricted workspace",
+      "sublabel": "NTFS identity-verified",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/workspace/sandbox.py",
+          "line": 28,
+          "end_line": 40,
+          "label": "workspace"
+        }
+      ]
+    },
+    {
+      "id": "audit",
+      "lane": "evidence",
+      "col": 5,
+      "type": "database",
+      "label": "Audit recording",
+      "sublabel": "hash-chained audit events",
+      "width": 140,
+      "sources": [
+        {
+          "path": "src/miku/storage/database.py",
+          "line": 27,
+          "end_line": 30,
+          "label": "state store"
+        }
+      ]
+    },
+    {
+      "id": "recovery",
+      "lane": "evidence",
+      "col": 5,
+      "type": "security",
+      "label": "Startup recovery",
+      "sublabel": "identity-based reconciliation",
+      "width": 140,
+      "yOffset": 96,
+      "sources": [
+        {
+          "path": "src/miku/authorization/recovery.py",
+          "line": 307,
+          "end_line": 330,
+          "label": "recovery"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "agent_req",
+      "to": "eval",
+      "variant": "emphasis"
+    },
+    {
+      "id": "e2",
+      "from": "eval",
+      "to": "denied",
+      "label": "deny or error",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "e3",
+      "from": "eval",
+      "to": "approval_needed",
+      "label": "write allowed",
+      "variant": "emphasis"
+    },
+    {
+      "id": "e4",
+      "from": "approval_needed",
+      "to": "human_review",
+      "label": "approval_id \u2014 no filesystem access",
+      "variant": "security"
+    },
+    {
+      "id": "e5",
+      "from": "human_review",
+      "to": "permit",
+      "label": "approval consumed at redemption",
+      "variant": "dashed"
+    },
+    {
+      "id": "e6",
+      "from": "repeat_req",
+      "to": "permit",
+      "label": "gate validates binding",
+      "variant": "emphasis"
+    },
+    {
+      "id": "e7",
+      "from": "permit",
+      "to": "write",
+      "variant": "emphasis"
+    },
+    {
+      "id": "e8",
+      "from": "write",
+      "to": "workspace",
+      "variant": "default"
+    },
+    {
+      "id": "e9",
+      "from": "write",
+      "to": "audit",
+      "label": "every outcome recorded",
+      "variant": "dashed"
+    },
+    {
+      "id": "e10",
+      "from": "audit",
+      "to": "recovery",
+      "label": "evidence, never rewrite",
+      "variant": "dashed",
+      "role": "branch"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "TARGET DESIGN \u2014 NOT ENABLED",
+      "items": [
+        "Production composes DenyAllPolicyEngine: no PermitGate, no PermitService, no Cedar execution path",
+        "Every step in this diagram is intended functionality, exercised only in test compositions today",
+        "Nothing in the current production runtime can reach the write path shown here"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Design constraints (verified)",
+      "items": [
+        "Human approval is required for write operations; approval TTL 240 s, permit TTL 120 s \u2014 fixed constants, not configuration (domain/permits.py)",
+        "Restart cancels pending approvals and revokes permits of interrupted boots",
+        "A policy Allow is never execution authority on its own \u2014 the permit gate is the execution boundary"
+      ]
+    },
+    {
+      "dot": "orange",
+      "title": "Crash-semantics constraints",
+      "items": [
+        "Uncertain write outcomes finalize INDETERMINATE and must never trigger automatic retries",
+        "Deletion intent is committed before any staging object is deleted; completion evidence only after deletion is observed",
+        "Recovery preserves filesystem identity and audit integrity; terminal COMMITTED outcomes are never rewritten"
+      ]
+    }
+  ]
+}

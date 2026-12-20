@@ -2,8 +2,8 @@ from uuid import UUID
 
 import pytest
 
-from miku.app import create_policy_engine
 from miku.domain.models import DirectoryResource, FileResource, ToolRequest, WorkspaceResource
+from miku.policy.deny import DenyAllPolicyEngine
 from miku.policy.interface import PolicyEngine
 
 
@@ -41,7 +41,7 @@ def test_runtime_engine_denies_every_operation_without_io(
 
     monkeypatch.setattr("builtins.open", forbidden_io)
     monkeypatch.setattr("pathlib.Path.open", forbidden_io)
-    engine: PolicyEngine = create_policy_engine()
+    engine: PolicyEngine = DenyAllPolicyEngine()
     decision = engine.evaluate(request, resource)
     assert decision.effect == "deny"
     assert decision.reason == "policy_unavailable"
@@ -49,7 +49,7 @@ def test_runtime_engine_denies_every_operation_without_io(
 
 
 def test_placeholder_cannot_authorize_a_different_workspace(tool_request):
-    decision = create_policy_engine().evaluate(
+    decision = DenyAllPolicyEngine().evaluate(
         tool_request, FileResource(workspace_id="other-workspace", path="notes.txt")
     )
     assert decision.effect == "deny"

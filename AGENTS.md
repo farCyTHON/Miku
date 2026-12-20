@@ -52,6 +52,10 @@ When instructions conflict, prioritize security invariants in `THREAT_MODEL.md` 
 8. Every decision and execution outcome is auditable without recording secret contents.
 9. Tool definitions are fingerprinted; an unexpected definition/schema change blocks invocation pending re-verification.
 10. Tool execution is confined to a disposable, dedicated workspace and a narrow tool catalog.
+11. Security-domain model instances must remain validator-consistent. Production source must not use Pydantic `model_construct()` or validation-bypassing `model_copy` operations; construct and validate a replacement instance instead. Deliberate adversarial uses are allowed only in tests.
+    - The production AST guard is conservative and syntactic: every attribute reference to `model_construct` is prohibited, and every attribute reference to `model_copy` is prohibited except a direct `obj.model_copy()`, `obj.model_copy(deep=True)`, or `obj.model_copy(deep=False)` call. Aliases, `functools.partial`, dynamic `**kwargs`, and method references passed to other functions are prohibited because they can carry the unvalidated update capability away from the visible call site.
+    - Direct safe copies remain permitted only because they do not replace fields; they cannot create a validator-inconsistent object from an already validated instance.
+    - The guard is not a complete Python sandbox. Deliberate reflection, dynamically constructed attribute access, or other in-process evasion may bypass static inspection. Trusted in-process code remains inside Miku's trust boundary; the guard exists to catch accidental production use, not malicious code execution.
 
 ## Quality gates
 - Add tests for every security-sensitive behavior before or alongside implementation.

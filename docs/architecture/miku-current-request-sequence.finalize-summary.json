@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "sequence",
+  "quality": "showcase",
+  "specification": {
+    "path": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.candidate.json",
+    "sha256": "e71c4a68da7b24b608e7f2819a5fc04d8f018d8b1e202c02e1058d4915f4794c",
+    "bytes": 6529
+  },
+  "artifact": {
+    "path": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.html",
+    "sha256": "b1d35efec770f26ed2d0d862d7fa1ea1d524a9592dd8481710e6c9ad7baba243",
+    "bytes": 761656
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.finalize.json",
+    "summaryReceipt": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.finalize-summary.json",
+    "browserCheckReceipt": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.browser-check.json"
+  },
+  "update": {
+    "status": "update_available",
+    "installedVersion": "3.0.1",
+    "availableVersion": "3.3.5",
+    "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v3.3.5",
+    "severity": "normal",
+    "checkedAt": "2026-12-17T14:17:43.240Z",
+    "source": "cache",
+    "noticeRequired": true,
+    "noticeText": "Archify update: 3.0.1 → 3.3.5. A previous check at 2026-12-17T14:17:43.240Z found a newer release. Release notes: https://github.com/tt-a1i/archify/releases/tag/v3.3.5. The installed Skill has not changed; ask to snooze or ignore this reminder.",
+    "eventKey": "archify@sha256:9bd02384334090925b39bd08475b08853969c123bd8d120e85eefcc11c903277"
+  },
+  "visualReview": "not-requested",
+  "durationMs": 1904
+}

@@ -1,5 +1,60 @@
 # Architecture
 
+## Implementation status - Milestone 4.5 (startup recovery)
+
+Production composition is unchanged: `server_cli.py` still constructs
+`ToolExecutor(workspace)` with deny-all policy behavior and no `PermitGate` or Cedar
+selection. Startup now performs recovery after the verified store, workspace-instance
+and tool-fingerprint checks and before uvicorn can accept a connection. Recovery uses
+only pinned-root, handle-relative workspace operations. It revokes prior-boot issued
+permits, cancels prior-boot pending approvals, reconciles interrupted attempts as
+`COMMITTED`, `FAILED` or terminal `INDETERMINATE` from durable phase plus NTFS file
+identity, audits unknown staging-like files without deleting them, and fails startup
+closed if recovery cannot complete honestly. It never writes file content, never
+renames and never re-executes the protected operation. Details are in ADR-052 and
+`MILESTONE_4_5.md`.
+
+Audit remediation (M4.5-001/002 and RA-1/2/3, pending independent review):
+`open_store` verifies the audit chain read-only before any migration write and
+binds its identity (event count and head hash) into the migration transaction; the
+migrated chain must reproduce that identity inside the transaction before COMMIT and
+again read-only after COMMIT, and a durable `store_meta` checkpoint keeps later
+starts fail-closed until that identity is proven, so workspace verification, boot
+creation, recovery and the listener only ever follow a verified, unshortened
+post-migration chain. Recovery staging deletion is write-ahead: a durable
+`staging_deletion_intended` annotation (binding the verified identity to the
+attempt's dedicated write-once `cleanup_staging_file_id`; `staging_file_id` stays
+the commit-gate identity) commits before the delete-by-handle, and `staging_orphan_deleted` commits with the
+attempt outcome only after the delete was observed to succeed. A later recovery
+reconciles an unresolved intent as deleted-now, `staging_deletion_unconfirmed`
+(absent; not attributed) or `staging_deletion_unresolved` (different or
+uninspectable object; never deleted).
+
+## Implementation status - Milestone 3.3 (pre-Milestone 4 hardening)
+
+No component boundary changed. `ToolExecutor` is still the only execution path and
+production still composes `DenyAllPolicyEngine`.
+
+- **Policy revision (ADR-031).** Bundle text is canonicalized before it is parsed
+  or hashed: CRLF and then bare CR become LF, nothing else changes. File-loaded,
+  packaged and in-memory text all go through `canonical_bundle_text`, the engine
+  parses the same canonical text it hashes, and the revision payload records the
+  canonicalization version `miku-text-lf/1`.
+- **Bearer tokens (ADR-032).** Configured and presented tokens must match
+  `[A-Za-z0-9_-]{32,512}` (the `secrets.token_urlsafe` alphabet). Candidates
+  outside it are rejected before `hmac.compare_digest`, so malformed or non-ASCII
+  input is HTTP 401, never HTTP 500. Valid candidates are compared as ASCII bytes.
+- **Session ID (ADR-033).** `sdk_transport_session_id()` is the single SDK-private
+  access point; an end-to-end canary ties it to the server-issued `Mcp-Session-Id`
+  under the pinned `mcp==2.3.0`.
+- **Dependencies (ADR-034).** `anyio`, `starlette`, `uvicorn` and `httpx2` are
+  direct runtime dependencies.
+
+**Milestone 4 requirement (ADR-035).** With a permitting test composition, a
+policy Allow alone currently executes `write_file`. Before anything but deny-all
+ships, writes must also require atomic consumption of a valid one-time permit.
+See `MILESTONE_3_3.md`.
+
 ## Implementation status - Milestone 3.1 (audit remediation)
 
 The architecture and the resource model are unchanged. The model is now
@@ -87,9 +142,12 @@ away before the workspace opener sees it would bypass root-link rejection.
    manager, bearer authentication middleware, session ownership binding,
    Host/Origin validation, and body-size enforcement.
 3. A static local bearer token must be explicitly configured for MCP startup.
-   It must be at least 32 characters and non-repetitive; these are format checks,
-   not proof of entropy. The verifier compares it with `hmac.compare_digest` and
-   returns only server-controlled principal data. The token is never accepted as
+   It must be 32 to 512 URL-safe characters (`[A-Za-z0-9_-]`, as produced by
+   `secrets.token_urlsafe(32)`) with at least 16 distinct characters; these are
+   format checks, not proof of entropy. The verifier rejects any presented value
+   outside that grammar before comparison (HTTP 401), compares well-formed values
+   with `hmac.compare_digest` over ASCII bytes, and returns only server-controlled
+   principal data (ADR-032). The token is never accepted as
    an identity claim inside tool arguments.
 4. Host validation accepts only the exact configured `127.0.0.1:port` authority.
    An invalid Origin is rejected with HTTP 403; invalid Host receives the SDK's
@@ -98,6 +156,8 @@ away before the workspace opener sees it would bypass root-link rejection.
 5. Stateful sessions are server-generated and ownership-checked by the SDK. The
    gateway uses the SDK connection's session ID rather than a caller-supplied
    session or client field. A fabricated session ID is rejected before dispatch.
+   The SDK exposes no public accessor, so the private read is isolated in
+   `sdk_transport_session_id()` and pinned by an end-to-end canary (ADR-033).
 6. Gateway middleware strictly validates raw `tools/call` parameters before the
    SDK's permissive generated models run. Only `list_files`, `read_file`, and
    `write_file` and their exact narrow argument keys are accepted. Extra identity,

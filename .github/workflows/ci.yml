@@ -1,0 +1,113 @@
+name: ci
+
+# Windows CI for Miku. Every gate below is a release-blocking security quality
+# gate; no step may use continue-on-error, and the job fails on the first failing
+# gate so a green workflow genuinely means every gate passed. Third-party actions
+# are pinned to full commit SHAs per the project supply-chain policy; the pinned
+# revisions were verified against the tagged releases below (tag -> commit) and
+# both predate their adoption here by well over seven days:
+#   actions/checkout v7.0.1      = 3d3c42e5aac5ba805825da76410c181273ba90b1
+#   astral-sh/setup-uv v10.4.2   = 36300bab3f61b84e19f32b6bd26b7897f3c7e951
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Minimal token permissions: the workflow only reads the checked-out source and
+# never calls the GitHub API, publishes artifacts, or accesses secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-gates:
+    name: Windows security gates
+    # The project supports Windows first (the handle backend is Windows-only);
+    # windows-latest is the appropriate runner. No POSIX job exists because the
+    # workspace backend deliberately skips non-Windows platforms.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # Pin uv itself so the toolchain is reproducible; matches the version
+          # used for local development and the M0-M4.7 security audit.
+          version: "0.13.12"
+          enable-cache: true
+          cache-suffix: windows-gates
+
+      # Gate 1: the lockfile must be consistent with pyproject.toml.
+      - name: Verify lockfile consistency
+        run: uv lock --check
+
+      # Gate 2: build the exact locked environment, all dependency groups.
+      # uv reads .python-version (3.14) and installs a managed CPython, so no
+      # separate Python setup action is required.
+      - name: Sync locked environment
+        run: uv sync --frozen --all-groups
+
+      # Informational only: reports whether this runner can create symlinks
+      # (Administrator privilege or Developer Mode). Symlink adversarial tests
+      # skip honestly when the privilege is absent; this probe makes the
+      # coverage visible in the log. This step never fails the job.
+      - name: Probe Windows symlink privilege (informational)
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP ("symlink-probe-" + [guid]::NewGuid())
+          $target = Join-Path $env:RUNNER_TEMP ("symlink-target-" + [guid]::NewGuid())
+          try {
+            New-Item -ItemType Directory -Path $target | Out-Null
+            New-Item -ItemType SymbolicLink -Path $probe -Target $target -ErrorAction Stop | Out-Null
+            Write-Output "SYMBOLIC LINK PRIVILEGE: AVAILABLE - symlink adversarial tests will execute"
+          } catch {
+            Write-Output "SYMBOLIC LINK PRIVILEGE: UNAVAILABLE - symlink adversarial tests will report honest skips"
+          } finally {
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $target -Force -Recurse -ErrorAction SilentlyContinue
+          }
+
+      # Gate 3: the full test suite. `pytest tests` is the documented full-tree
+      # gate. Skips are reported honestly in the output; the suite must pass
+      # with zero failures.
+      - name: Run full test suite
+        run: uv run --frozen pytest tests -q
+
+      # Gate 4: formatting.
+      - name: Ruff format check
+        run: uv run --frozen ruff format --check .
+
+      # Gate 5: lint.
+      - name: Ruff lint
+        run: uv run --frozen ruff check .
+
+      # Gate 6: strict mypy over src/ (strictness configured in pyproject.toml).
+      # The runner is Windows, so the checked platform matches production.
+      - name: Strict mypy
+        run: uv run --frozen mypy src
+
+      # Gate 7: the integrity tripwire on its own so hash-baseline regressions
+      # are visible even when reviewers read only gate-level results. It also
+      # runs inside the full suite above; this duplication is deliberate.
+      - name: Integrity tripwire
+        run: uv run --frozen pytest tests/integrity/test_tripwire.py -q
+
+      # Gate 8: dependency audit. Exports exactly the locked runtime dependency
+      # set (hashes stripped because pip-audit only needs name/version pins) and
+      # audits it with a pinned pip-audit. pip-audit itself is NOT added to the
+      # project dependencies; uvx runs it in an ephemeral environment. Fails the
+      # job on any known vulnerability in the runtime dependency closure.
+      - name: Dependency audit (pip-audit)
+        shell: pwsh
+        run: |
+          $req = Join-Path $env:RUNNER_TEMP "miku-runtime-requirements.txt"
+          uv export --frozen --no-hashes --no-dev --no-emit-project -o $req
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uvx pip-audit@2.10.1 -r $req --progress-spinner off

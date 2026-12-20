@@ -1,0 +1,9 @@
+{
+  "tool_set_fingerprint": "sha256:56c3a339b958fd9240affd64118a4e5a976de6b1cf583ee9ed3db2ccbca962a4",
+  "tools": {
+    "list_files": "sha256:e9d0bb0e3cf84107d100ed13ae703c885cf36afc7d4579ec49cc7773106b3b9a",
+    "read_file": "sha256:3922fc3acb4bced04a917d98fd5ca2ab7acd9f686418dd0056d1d247cc844736",
+    "write_file": "sha256:35d5d24bc71846277551678f867be2dd4828bcbdd9f11c32a745d87e6a58e6c9"
+  },
+  "v": "miku-tool-manifest/1"
+}

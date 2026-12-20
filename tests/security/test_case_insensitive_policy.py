@@ -25,19 +25,30 @@ def cedar_case(workspace_case):
     (workspace_case.root / "drafts" / "Private").mkdir()
     (workspace_case.root / "drafts" / "Private" / "plan.txt").write_bytes(b"PRIVATE_PLAN\n")
     policy = RecordingCedar(engine())
-    executor = ToolExecutor(workspace_case.workspace, policy_engine=policy)
+    executor = ToolExecutor(
+        workspace_case.workspace, policy_engine=policy, permits=workspace_case.permits.service
+    )
     return workspace_case, executor, policy
 
 
-def run(executor: ToolExecutor, tool: str, path: str, content: str = "MUST_NOT_BE_WRITTEN"):
-    return executor.execute(request(tool, path, content=content))
+def run(
+    executor: ToolExecutor, tool: str, path: str, content: str = "MUST_NOT_BE_WRITTEN", case=None
+):
+    """M4.4: Cedar-allowed writes drive the real approval/permit flow; denials
+    still surface from the first call, before any approval creation."""
+    if tool != "write_file":
+        return executor.execute(request(tool, path, content=content))
+    assert case is not None
+    return case.permits.approved_write_request(
+        lambda: request(tool, path, content=content), executor=executor
+    )
 
 
 def assert_denied_without_side_effects(case, executor, tool, path, code="policy_denied"):
     before = snapshot(case.root)
     outside_before = snapshot(case.outside)
     with pytest.raises(WorkspaceError) as error:
-        run(executor, tool, path)
+        run(executor, tool, path, case=case)
     assert error.value.code == code
     assert snapshot(case.root) == before
     assert snapshot(case.outside) == outside_before
@@ -69,7 +80,9 @@ def test_unrelated_names_remain_accessible_and_keep_their_spelling(cedar_case):
     """4. The key is for matching only: the file is created with the requested
     spelling, and the resource handed to the policy keeps the original path."""
     case, executor, policy = cedar_case
-    assert run(executor, "write_file", "drafts/Notes.TXT", "draft") == WriteReceipt(bytes_written=5)
+    assert run(executor, "write_file", "drafts/Notes.TXT", "draft", case=case) == WriteReceipt(
+        bytes_written=5
+    )
     assert sorted(entry.name for entry in (case.root / "drafts").iterdir()) == [
         "Notes.TXT",
         "Private",
