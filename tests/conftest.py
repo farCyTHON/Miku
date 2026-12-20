@@ -239,8 +239,13 @@ def gateway_case(
 ) -> Iterator[GatewayCase]:
     root = tmp_path / "workspace"
     root.mkdir()
+    # The state directory is deliberately NOT pre-created: open_store creates a
+    # missing state directory through the production create_private_directory
+    # path, so its owner-only DACL is genuine rather than inherited from the
+    # test harness's temporary tree. On a workstation that inheritance happens
+    # to grant the user, but on a provisioned CI runner it does not — and the
+    # production owner-only validation correctly refuses the inherited shape.
     state = tmp_path / "state"
-    state.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "canary.txt").write_bytes(b"OUTSIDE_SECRET_CANARY")
