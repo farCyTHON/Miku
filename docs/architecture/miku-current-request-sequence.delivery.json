@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "8cdc6e6c-6691-4056-8962-15a7023cd24b",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.candidate.json",
+  "output": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-request-sequence.html",
+  "specification": {
+    "sha256": "e71c4a68da7b24b608e7f2819a5fc04d8f018d8b1e202c02e1058d4915f4794c",
+    "bytes": 6529
+  },
+  "artifact": {
+    "sha256": "b1d35efec770f26ed2d0d862d7fa1ea1d524a9592dd8481710e6c9ad7baba243",
+    "bytes": 761656
+  }
+}

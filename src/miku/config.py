@@ -53,6 +53,8 @@ class Settings(StrictModel):
     mcp_bearer_token: SecretStr | None = Field(default=None, repr=False)
     mcp_max_request_bytes: Annotated[int, Field(ge=1024, le=1_500_000)] = 1_200_000
     mcp_execution_timeout_seconds: Annotated[int, Field(ge=1, le=30)] = 5
+    policy_policies_path: Path | None = None
+    policy_schema_path: Path | None = None
 
     @field_validator("mcp_bearer_token")
     @classmethod
@@ -87,6 +89,36 @@ class Settings(StrictModel):
             raise ValueError("Workspace and state locations must not overlap")
         return self
 
+    @model_validator(mode="after")
+    def validate_policy_configuration(self) -> Self:
+        """Require complete, consistent, absolute policy paths when configured.
+
+        M4.6.1: these fields are inert configuration data only. Nothing in this
+        milestone loads them into an engine or changes the deny-all composition.
+        A schema path without a policies path is meaningless — the packaged
+        schema is the default precisely so that only the policies file decides
+        enablement — so partial configuration is rejected rather than guessed.
+        """
+        policies = self.policy_policies_path
+        schema = self.policy_schema_path
+        if schema is not None and policies is None:
+            raise ValueError("A policy schema path requires a policies path")
+        for candidate in (policies, schema):
+            if candidate is not None and not candidate.is_absolute():
+                raise ValueError("Configured policy locations must be absolute")
+        if policies is not None and schema is not None and policies == schema:
+            raise ValueError("Policy schema and policies must be distinct files")
+        if policies is not None:
+            workspace = self.workspace_root.resolve()
+            state = self.state_dir.resolve()
+            for candidate in (policies, schema):
+                if candidate is None:
+                    continue
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(workspace) or resolved.is_relative_to(state):
+                    raise ValueError("Policy files must not lie inside data locations")
+        return self
+
 
 def load_settings(path: Path | None = None) -> Settings:
     """Load explicit TOML, resolving relative locations against its parent.
@@ -100,7 +132,7 @@ def load_settings(path: Path | None = None) -> Settings:
         config_path = path.resolve()
         with config_path.open("rb") as source:
             values = tomllib.load(source)
-        for field in ("workspace_root", "state_dir"):
+        for field in ("workspace_root", "state_dir", "policy_policies_path", "policy_schema_path"):
             if field in values:
                 value = values[field]
                 if not isinstance(value, str) or not value:

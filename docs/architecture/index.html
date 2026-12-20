@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Miku M4.5 — Architecture Presentation</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #16161a; color: #d7d7dc; font-family: "Segoe UI", system-ui, sans-serif; }
+  header { padding: 28px 36px 18px; border-bottom: 1px solid #2c2c33; }
+  h1 { font-size: 22px; font-weight: 600; letter-spacing: 0.02em; }
+  .sub { color: #8b8b95; font-size: 13px; margin-top: 6px; }
+  nav { display: flex; gap: 8px; padding: 14px 36px; border-bottom: 1px solid #2c2c33; position: sticky; top: 0; background: #16161a; z-index: 5; }
+  nav button { background: #202027; color: #b9b9c2; border: 1px solid #34343d; border-radius: 6px; padding: 8px 16px; font-size: 13px; cursor: pointer; }
+  nav button.active { background: #2e2e38; color: #ffffff; border-color: #565664; }
+  .panel { display: none; padding: 18px 28px 28px; }
+  .panel.active { display: block; }
+  .note { font-size: 12.5px; color: #9a9aa4; margin-bottom: 10px; max-width: 1100px; line-height: 1.5; }
+  .note strong { color: #d7d7dc; }
+  .warn { color: #e8b458; font-weight: 600; }
+  iframe { width: 100%; height: 78vh; border: 1px solid #2c2c33; border-radius: 8px; background: #0f0f12; }
+  footer { padding: 16px 36px; color: #6c6c76; font-size: 12px; border-top: 1px solid #2c2c33; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Miku — Source-Backed Architecture (Milestone 4.5)</h1>
+  <div class="sub">Local-first, policy-enforcing MCP tool gateway &middot; baseline commit <code>1e99551</code> + M4.5 remediation working tree &middot; production posture: <strong>DENY ALL</strong> — protected write execution is not enabled</div>
+</header>
+<nav>
+  <button class="active" data-panel="a">A &middot; Current architecture</button>
+  <button data-panel="b">B &middot; MCP request sequence</button>
+  <button data-panel="c">C &middot; Intended write-approval (future)</button>
+</nav>
+
+<section class="panel active" id="panel-a">
+  <p class="note"><strong>What actually runs today.</strong> The <code>miku-server</code> composition: loopback-only Streamable HTTP transport on <code>127.0.0.1/mcp</code>, bearer-token authentication, three registered MCP tools, and the production <strong>DenyAllPolicyEngine</strong>. Startup verifies storage integrity, workspace identity and tool fingerprints, then runs interrupted-boot recovery before any listener accepts a connection. The <code>miku</code> command is a foundation status command only — it is not a server.</p>
+  <iframe src="miku-current-architecture.html" title="Current implemented architecture"></iframe>
+</section>
+
+<section class="panel" id="panel-b">
+  <p class="note"><strong>A real production request, end to end.</strong> Authentication, tool discovery, then a tool call — denied with the closed error code <code>policy_denied</code> before any filesystem access. In the production composition even reads are denied; nothing reaches the workspace. Error responses carry closed codes only, never native message text.</p>
+  <iframe src="miku-current-request-sequence.html" title="Current MCP request sequence"></iframe>
+</section>
+
+<section class="panel" id="panel-c">
+  <p class="note"><span class="warn">TARGET DESIGN — NOT ENABLED IN CURRENT PRODUCTION RUNTIME.</span> The intended write-approval workflow: human approval (TTL 240&#8239;s), redemption by identical repeated request, short-lived single-use permit (TTL 120&#8239;s), identity-verified two-phase write, hash-chained audit evidence, and startup recovery. This path exists in test compositions only; production cannot reach it.</p>
+  <iframe src="miku-future-write-approval.html" title="Intended future write-approval workflow"></iframe>
+</section>
+
+<footer>
+  Generated with Archify from repository evidence. Editable candidates: <code>miku-*.candidate.json</code> in this folder. Evidence mapping: <code>EVIDENCE.md</code>.
+</footer>
+<script>
+  document.querySelectorAll('nav button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('nav button').forEach(function (b) { b.classList.remove('active'); });
+      document.querySelectorAll('.panel').forEach(function (p) { p.classList.remove('active'); });
+      btn.classList.add('active');
+      document.getElementById('panel-' + btn.dataset.panel).classList.add('active');
+    });
+  });
+</script>
+</body>
+</html>

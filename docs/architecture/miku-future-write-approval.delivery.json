@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "4485fc5f-35f5-4854-8c9a-e370c2b62519",
+  "status": "current",
+  "command": "deliver",
+  "type": "workflow",
+  "input": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-future-write-approval.candidate.json",
+  "output": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-future-write-approval.html",
+  "specification": {
+    "sha256": "e398660837787d468552a1adbfc68b1dd91b930acc81b88fc473b5d83ccd9b71",
+    "bytes": 8550
+  },
+  "artifact": {
+    "sha256": "74a1f928377b954167a72ffc5fd9f7659897a822592b3cd8f52ad632a51baf28",
+    "bytes": 766524
+  }
+}

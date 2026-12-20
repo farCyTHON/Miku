@@ -120,6 +120,33 @@ def assert_target(root: Path, name: str, content: bytes | None):
         assert path.read_bytes() == content
 
 
+def test_scan_recovery_staging_recurses_into_plain_subdirectories(tmp_path):
+    """M4.7.2 regression: workspaces containing ordinary subdirectories must scan.
+
+    Before the fix, scanning any workspace with a subdirectory failed closed
+    with filesystem_unavailable — making every Cedar-configured restart
+    impossible after a single write into a policy-permitted subdirectory such
+    as drafts/. The scan must recurse, find staging-like files at depth, and
+    leave ordinary files and directories untouched.
+    """
+    from miku.workspace.sandbox import RestrictedWorkspace
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "drafts").mkdir()
+    (root / "drafts" / "notes.txt").write_text("ordinary content", encoding="utf-8")
+    staging = root / "drafts" / ".miku-stage-deadbeefdeadbeefdeadbeefdeadbeef-target.txt"
+    staging.write_bytes(b"staged bytes")
+    (root / "normal.txt").write_text("root file", encoding="utf-8")
+    with RestrictedWorkspace(root, "test-workspace") as workspace:
+        entries = workspace.scan_recovery_staging()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry.parent_path == "drafts"
+    assert entry.name == staging.name
+    assert entry.size == len(b"staged bytes")
+
+
 def test_unclean_issued_permit_is_revoked_and_pending_approval_cancelled(tmp_path):
     case = permit_case(tmp_path)
     try:

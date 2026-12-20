@@ -1266,8 +1266,13 @@ tamper-evident. It stays as operational diagnostics. **Durable audit is the
 `operator_login_succeeded`, `operator_login_failed`, `operator_logout`,
 `operator_session_expired`, `operator_access_denied`, `audit_verified`.
 
-`attempt_annotated` carries a closed reason from `AttemptAnnotationReason`.
-The recovery write-ahead deletion protocol (14.3) uses three of them:
+`attempt_annotated` carries a closed reason: recovery annotations (actor RECOVERY)
+use `AttemptAnnotationReason`; operator annotations of `INDETERMINATE` attempts
+(actor OPERATOR, endpoint in 10.2) use the disjoint `OperatorAnnotationReason`
+vocabulary — `target_verified_correct`, `target_verified_incorrect`,
+`target_restored_manually`, `investigated_no_action` — and are strictly additive
+audit evidence that never alters attempt, permit or filesystem state (ADR-056).
+The recovery write-ahead deletion protocol (14.3) uses three of the recovery reasons:
 
 | Reason | Meaning — none of these is a claim that Miku deleted a file |
 |---|---|

@@ -28,6 +28,7 @@ from miku.audit.chain import (
     ExecutionCommittedPayload,
     ExecutionFailedPayload,
     ExecutionIndeterminatePayload,
+    OperatorAnnotationReason,
     PermitReservedPayload,
     PermitRevokedPayload,
     PermitUnavailablePayload,
@@ -679,6 +680,83 @@ def has_committed_indeterminate_annotation(store: StateStore, *, permit_id: str)
         raise _store_error(error) from None
     finally:
         conn.close()
+
+
+def get_attempt_row(store: StateStore, *, attempt_id: str) -> dict[str, object] | None:
+    """Attempt metadata for the control plane; never paths or staging names."""
+    attempt_id = _uuid(attempt_id)
+    try:
+        with store.read_tx() as conn:
+            row = conn.execute(
+                "SELECT attempt_id, permit_id, phase, outcome, outcome_source,"
+                " started_at, updated_at FROM execution_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "attempt_id": row[0],
+            "permit_id": row[1],
+            "phase": row[2],
+            "outcome": row[3],
+            "outcome_source": row[4],
+            "started_at": row[5],
+            "updated_at": row[6],
+        }
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def annotate_attempt_operator(
+    store: StateStore,
+    *,
+    attempt_id: str,
+    operator_id: str,
+    boot_id: str,
+    reason: OperatorAnnotationReason,
+) -> None:
+    """D5 operator annotation: strictly additive, audit-only, one transaction.
+
+    The attempt must already be terminal-INDETERMINATE — because that outcome is
+    terminal it can never race away, and the in-transaction recheck is the
+    authoritative fail-closed guard regardless. This function deliberately
+    contains no UPDATE statement at all: the attempt row, the permit row and
+    every other table are byte-identical before and after. The only effect is
+    one ``attempt_annotated`` event with actor OPERATOR. Repeated annotations
+    are permitted and additive: each is independent operator evidence in chain
+    order, and none of them alters state (documented D5 semantics).
+
+    The exact-type check on ``reason`` is load-bearing: it makes smuggling a
+    recovery vocabulary value into an operator annotation a type error, keeping
+    the two actors' vocabularies disjoint by construction.
+    """
+    if type(reason) is not OperatorAnnotationReason:
+        raise StoreError(StoreFailure.INVALID_INPUT)
+    attempt_id, operator_id, boot_id = (
+        _uuid(attempt_id),
+        _uuid(operator_id),
+        _uuid(boot_id),
+    )
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT outcome, permit_id FROM execution_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None or row[0] != "INDETERMINATE":
+                raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=boot_id,
+                event_type=AuditEventType.ATTEMPT_ANNOTATED,
+                actor_kind=ActorKind.OPERATOR,
+                payload=AttemptAnnotatedPayload(attempt_id=attempt_id, reason=reason),
+                actor_id=operator_id,
+                permit_id=str(row[1]),
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
 
 
 def _safe_recovery_parent_path(value: str) -> bool:

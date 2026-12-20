@@ -94,8 +94,9 @@ class ToolExecutor:
     Test policies exercise primitives through this same boundary. No runtime
     option selects a permitting policy. When ``permits`` is None, every write
     is denied with ``permit_unavailable`` after the initial Cedar evaluation:
-    a policy Allow is never execution authority on its own (I2). Production
-    composition never injects a gate (I12).
+    a policy Allow is never execution authority on its own (I2). M4.6.2
+    (ADR-055) retires I12: production now injects the full audit gate
+    precisely because executor-path audit requires it.
 
     Executor-path audit (spec 12.2, 13.3) is emitted through the injected gate,
     so every permit-capable composition audits and the gate-less production

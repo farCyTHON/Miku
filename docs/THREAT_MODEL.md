@@ -42,7 +42,7 @@ Prevent an MCP caller from causing a protected tool side effect unless the reque
 | Caller identity/session forgery | Ignore client info and identity-like tool fields; derive agent from verified token and session from SDK-owned connection state | Extra identity arguments rejected; fabricated session IDs rejected before executor dispatch |
 | Argument smuggling through permissive SDK models | Strict raw `tools/call` shape validation before SDK argument coercion | Extra, missing, wrong-type, task/input-response/request-state fields fail before dispatch |
 | MCP request resource exhaustion | Bounded request body, at most 16 sessions, idle timeout, execution deadline | Oversized POST receives HTTP 413; expired executor deadline produces `execution_timeout` before policy/filesystem work |
-| Local control API abuse | Loopback-only, random operator token, Host/Origin checks, no wildcard CORS | Missing/wrong token and bad Origin rejected |
+| Local control API abuse | Loopback-only fixed port 8766 composed only in Cedar+gate mode, boot-bound operator sessions from print-once provisioned credentials, per-listener login rate limiting, exact Host/Origin checks, 64 KiB body cap, closed error codes, no CORS | Missing/wrong credential and bad Origin rejected; cross-plane credential confusion fails both directions against the production composition |
 
 ## Explicit assumptions
 - A local attacker with control of the operating system, process memory, administrator/root privileges, or the Miku source code can bypass a local educational prototype. This is outside MVP protection.
@@ -290,6 +290,34 @@ Remaining limits:
   operator separation.
 - The six Windows symlink tests still have not run on this account
   (`WinError 1314`); they are skipped, not passed.
+
+## Milestone 4.7 evidence and remaining limits
+
+The operator control plane is now a **live production attack surface** for the
+first time: ADR-056 composes it as a second loopback listener in the
+`miku-server` process, exactly when — and only when — the Cedar+gate composition
+exists. The exposure accepted and the mitigations proven:
+
+| New or changed consideration | Treatment and evidence |
+|---|---|
+| Control listener reachable by any local process | Loopback-only fixed port 8766, exact Host/Origin enforcement, boot-bound session authentication on every endpoint, role-bit authorization, strict JSON with a 64 KiB streaming cap, closed error codes — all regression-proven against the production-composed listeners in the M4.7.2 cross-plane suite, not only isolated test applications |
+| Credential brute force over loopback | 5 failures/minute/listener rate limiting, 256-bit print-once credentials, domain-separated digest-only storage; residual documented |
+| Cross-plane credential confusion | Disjoint credential grammars and disjoint verifier tables; the MCP bearer at the control plane and an operator session at the MCP plane both fail — proven both directions in the negative matrix |
+| Port squatting / denial-of-approval | Squatting is detected at startup and is fatal before the MCP listener starts; mid-run control-plane death degrades approval availability only — the gateway continues, the death is recorded through the closed operational log, and no security invariant weakens because approvals fail closed naturally. Local process control remains inside the accepted attacker envelope |
+| Operator session theft on the operator's machine | Inside the local-attacker residual envelope; bounded by idle/absolute session expiry and revoked wholesale at every restart (boot binding) |
+| Approval of hostile content by a careless operator | Echo binding forces retrieval and exact echo of the reviewed bytes; content reading is approver-only. This is the designed human-in-the-loop control, not a bypass — the system never claims approval is a safety proof |
+| Blind or mistaken operator annotation | Annotation is audit-only and additive: it cannot mutate attempt, permit, or filesystem state by construction (the transition contains no UPDATE). A wrong annotation is itself evidence and correctable only by a further additive annotation — never by erasure |
+| Annotation vocabulary confusion | Operator and recovery annotation vocabularies are disjoint closed enums enforced at the payload model and again by an exact-type runtime check in the transition; a recovery reason submitted by an operator is rejected before any store access |
+| Pending-content confidentiality at rest | DPAPI user-scope protection with per-row entropy — pre-existing, unchanged; annotation payloads carry no content, no credentials, no paths |
+
+Remaining limits:
+- The control plane is single-instance per machine by fixed-port design; that
+  is the accepted single-workspace product shape, not a scaling position.
+- Operators discover `INDETERMINATE` attempts through the auditor-role audit
+  feed; a dedicated attempts listing endpoint does not exist (spec surface is
+  implemented exactly).
+- Remote operation, multi-agent authentication, and the TUI remain future
+  milestones and are explicitly non-goals here.
 
 ## Non-goals and claims to avoid
 - Do not claim Miku prevents prompt injection. It enforces boundaries on tool execution even if a model is manipulated.

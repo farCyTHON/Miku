@@ -138,11 +138,41 @@ class AttemptAnnotationReason(StrEnum):
     STAGING_DELETION_UNRESOLVED = "staging_deletion_unresolved"
 
 
+class OperatorAnnotationReason(StrEnum):
+    """Closed operator reconciliation annotations for INDETERMINATE attempts.
+
+    Deliberately separate from ``AttemptAnnotationReason``: recovery reasons
+    describe staging-cleanup evidence produced by the recovery machine itself,
+    while operator reasons record a human's manual reconciliation assessment.
+    The vocabularies never mix so the actor of an annotation is unambiguous
+    even if the actor column is ignored. An operator annotation is audit-only:
+    it never alters the attempt, the permit, or any filesystem state (D5).
+    """
+
+    # The operator inspected the target; the write outcome is correct and
+    # complete as the approved intent required. No further action needed.
+    TARGET_VERIFIED_CORRECT = "target_verified_correct"
+    # The operator inspected the target; its content is absent, partial, or
+    # otherwise not what the approved intent required.
+    TARGET_VERIFIED_INCORRECT = "target_verified_incorrect"
+    # The operator manually restored or cleaned up outside Miku; the system
+    # must not treat the workspace as carrying any Miku-managed residue.
+    TARGET_RESTORED_MANUALLY = "target_restored_manually"
+    # The operator investigated and deliberately took no action; the record
+    # exists so the unreconciled outcome is visibly acknowledged, not silent.
+    INVESTIGATED_NO_ACTION = "investigated_no_action"
+
+
 class AttemptAnnotatedPayload(StrictModel):
-    """A closed recovery annotation attached to one execution attempt."""
+    """A closed annotation attached to one execution attempt.
+
+    Recovery annotations carry ``AttemptAnnotationReason`` with actor
+    RECOVERY; operator annotations carry ``OperatorAnnotationReason`` with
+    actor OPERATOR. The two vocabularies are disjoint by construction.
+    """
 
     attempt_id: str
-    reason: AttemptAnnotationReason
+    reason: AttemptAnnotationReason | OperatorAnnotationReason
 
 
 class StagingOrphanDeletedPayload(StrictModel):
@@ -394,6 +424,7 @@ class ControlCapability(StrEnum):
     REVOKE_PERMIT = "revoke_permit"
     READ_AUDIT = "read_audit"
     VERIFY_AUDIT = "verify_audit"
+    ANNOTATE_ATTEMPT = "annotate_attempt"
 
 
 class OperatorAccessDeniedPayload(StrictModel):

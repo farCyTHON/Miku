@@ -228,7 +228,7 @@ def require(roles: int, capability: str) -> bool:
     """
     if capability == "view_metadata":
         return True
-    if capability in ("read_content", "decide_approval"):
+    if capability in ("read_content", "decide_approval", "annotate_attempt"):
         return bool(roles & ROLE_APPROVER)
     if capability == "revoke_permit":
         return bool(roles & (ROLE_APPROVER | ROLE_ADMIN))

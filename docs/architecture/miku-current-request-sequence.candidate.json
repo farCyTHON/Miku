@@ -1,0 +1,285 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Miku M4.5 \u2014 Production MCP Request Sequence (deny-all)",
+    "output": "docs/architecture/miku-current-request-sequence.html",
+    "column_fit": "spread",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/farCyTHON/Miku",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "1e99551165497050dc40717340634849ccaf2005"
+    }
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "MCP client",
+      "sublabel": "fixed demo scenario",
+      "sources": [
+        {
+          "path": "src/miku/demo/client.py",
+          "line": 44,
+          "end_line": 90,
+          "label": "fixed scenario"
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "type": "backend",
+      "label": "HTTP /mcp",
+      "sublabel": "loopback 127.0.0.1",
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 309,
+          "end_line": 328,
+          "label": "loopback app"
+        }
+      ]
+    },
+    {
+      "id": "authn",
+      "type": "security",
+      "label": "Bearer verifier",
+      "sublabel": "token + scope + resource",
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 41,
+          "end_line": 70,
+          "label": "verifier"
+        }
+      ]
+    },
+    {
+      "id": "dispatcher",
+      "type": "backend",
+      "label": "Dispatcher",
+      "sublabel": "typed request, closed errors",
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 203,
+          "end_line": 252,
+          "label": "execute"
+        }
+      ]
+    },
+    {
+      "id": "executor",
+      "type": "backend",
+      "label": "ToolExecutor",
+      "sublabel": "validate then authorize",
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 154,
+          "end_line": 215,
+          "label": "execute"
+        }
+      ]
+    },
+    {
+      "id": "policy",
+      "type": "security",
+      "label": "DenyAll policy",
+      "sublabel": "DENY ALL \u2014 production",
+      "sources": [
+        {
+          "path": "src/miku/policy/deny.py",
+          "line": 22,
+          "end_line": 27,
+          "label": "deny all"
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 150,
+      "to": 300,
+      "label": "Connect + authenticate"
+    },
+    {
+      "from": 310,
+      "to": 420,
+      "label": "Tool discovery"
+    },
+    {
+      "from": 430,
+      "to": 660,
+      "label": "Tool call \u2014 denied"
+    }
+  ],
+  "messages": [
+    {
+      "id": "m1",
+      "from": "client",
+      "to": "transport",
+      "y": 165,
+      "label": "POST /mcp initialize (Authorization: bearer)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "m2",
+      "from": "transport",
+      "to": "authn",
+      "y": 195,
+      "label": "validate token, scope, resource",
+      "variant": "security"
+    },
+    {
+      "id": "m3",
+      "from": "authn",
+      "to": "transport",
+      "y": 225,
+      "label": "accepted \u2014 or 401 before any dispatch",
+      "variant": "return"
+    },
+    {
+      "id": "m4",
+      "from": "transport",
+      "to": "client",
+      "y": 255,
+      "label": "session established",
+      "variant": "return"
+    },
+    {
+      "id": "m5",
+      "from": "client",
+      "to": "transport",
+      "y": 330,
+      "label": "tools/list",
+      "variant": "default"
+    },
+    {
+      "id": "m6",
+      "from": "transport",
+      "to": "client",
+      "y": 365,
+      "label": "list_files, read_file, write_file",
+      "variant": "return"
+    },
+    {
+      "id": "m7",
+      "from": "client",
+      "to": "transport",
+      "y": 450,
+      "label": "tools/call write_file(path, content)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "m8",
+      "from": "transport",
+      "to": "dispatcher",
+      "y": 480,
+      "label": "validated typed call",
+      "variant": "default"
+    },
+    {
+      "id": "m9",
+      "from": "dispatcher",
+      "to": "executor",
+      "y": 510,
+      "label": "execute(ToolRequest)",
+      "variant": "default"
+    },
+    {
+      "id": "m10",
+      "from": "executor",
+      "to": "policy",
+      "y": 540,
+      "label": "evaluate(request, resource)",
+      "variant": "security"
+    },
+    {
+      "id": "m11",
+      "from": "policy",
+      "to": "executor",
+      "y": 570,
+      "label": "deny \u2014 content never examined",
+      "variant": "return"
+    },
+    {
+      "id": "m12",
+      "from": "executor",
+      "to": "dispatcher",
+      "y": 600,
+      "label": "WorkspaceError policy_denied \u2014 no filesystem access",
+      "variant": "return"
+    },
+    {
+      "id": "m13",
+      "from": "dispatcher",
+      "to": "client",
+      "y": 635,
+      "label": "{status: error, error.code: policy_denied}",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "transport",
+      "from": 165,
+      "to": 640,
+      "type": "backend"
+    },
+    {
+      "participant": "authn",
+      "from": 195,
+      "to": 228,
+      "type": "security"
+    },
+    {
+      "participant": "dispatcher",
+      "from": 480,
+      "to": 605,
+      "type": "backend"
+    },
+    {
+      "participant": "executor",
+      "from": 510,
+      "to": 603,
+      "type": "backend"
+    },
+    {
+      "participant": "policy",
+      "from": 540,
+      "to": 572,
+      "type": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Production truth",
+      "items": [
+        "DenyAllPolicyEngine denies every request \u2014 reads and listings too, not just writes",
+        "The denial happens before any filesystem access; the workspace is never touched",
+        "The response is a structured tool result with closed code policy_denied, never a native error text"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Transport security",
+      "items": [
+        "Host is constrained to literal 127.0.0.1 in configuration validation",
+        "DNS-rebinding protection with explicit allowed hosts and origins",
+        "An invalid or missing bearer token is refused before tool dispatch"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Error discipline",
+      "items": [
+        "Clients receive closed error codes only \u2014 never paths, payloads, or exception text",
+        "write_file timeouts report execution_outcome_unknown rather than a false outcome"
+      ]
+    }
+  ]
+}

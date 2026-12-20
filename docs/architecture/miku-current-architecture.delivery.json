@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "3755568c-ff4a-4f8f-a3b9-e755116c92f0",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-architecture.candidate.json",
+  "output": "H:\\Edu Materials\\10Th trimester\\FYDP -1\\Miku\\docs\\architecture\\miku-current-architecture.html",
+  "specification": {
+    "sha256": "8c87b34bc16620b0fbb673e384219b16b648b9f7802c0400aeda1869db783047",
+    "bytes": 9478
+  },
+  "artifact": {
+    "sha256": "3086c8da7b030d29ad7700b3f67fa2327b00924cde54e3ae8535867e7c873aff",
+    "bytes": 771885
+  }
+}

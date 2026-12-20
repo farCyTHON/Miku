@@ -29,6 +29,7 @@ from miku.audit.chain import (
     ControlResource,
     EmptyPayload,
     OperatorAccessDeniedPayload,
+    OperatorAnnotationReason,
     RejectReason,
     append_event,
     verify_chain,
@@ -56,7 +57,9 @@ from miku.storage.database import StateStore
 from miku.storage.errors import StoreError
 from miku.storage.repositories import (
     SessionAuthentication,
+    annotate_attempt_operator,
     get_approval_row,
+    get_attempt_row,
     get_permit_row,
     list_approval_rows,
     list_audit_rows,
@@ -454,6 +457,56 @@ async def post_reject(request: Request) -> Response:
     return JSONResponse({"rejected": True})
 
 
+async def post_annotate_attempt(request: Request) -> Response:
+    """D5: approver-only audit-only annotation of an INDETERMINATE attempt.
+
+    The annotation is one ``attempt_annotated`` event with actor OPERATOR; no
+    attempt, permit or filesystem state ever changes. ``reason_code`` is the
+    whole body: the attempt identity is already bound by the path, and the
+    operator vocabulary is closed — anything else is rejected before any store
+    access. Repeated annotations are additive evidence, never a state change.
+    """
+    ctx: ControlContext = request.app.state.ctx
+    session, error = await _auth(request)
+    if error is not None:
+        return error
+    assert session is not None
+    if not require(session.roles, "annotate_attempt"):
+        return _deny(
+            ctx, actor_id=session.operator_id, capability=ControlCapability.ANNOTATE_ATTEMPT
+        )
+    body, body_error = await _json_body(request)
+    if body_error is not None:
+        return body_error
+    assert body is not None
+    reason_text = body.get("reason_code")
+    if type(reason_text) is not str:
+        return _error(400, "invalid_request")
+    try:
+        reason = OperatorAnnotationReason(reason_text)
+    except ValueError:
+        return _error(400, "invalid_reason_code")
+    try:
+        row = get_attempt_row(ctx.store, attempt_id=request.path_params["id"])
+    except StoreError:
+        row = None
+    if row is None:
+        return _error(404, "not_found")
+    if row["outcome"] != "INDETERMINATE":
+        return _error(409, "not_indeterminate")
+    try:
+        annotate_attempt_operator(
+            ctx.store,
+            attempt_id=request.path_params["id"],
+            operator_id=session.operator_id,
+            boot_id=ctx.boot.boot_id,
+            reason=reason,
+        )
+    except StoreError:
+        return _error(500, "store_unavailable")
+    return JSONResponse({"annotated": True})
+
+
 async def get_permits(request: Request) -> Response:
     """Permit metadata only: secrets and secret hashes are never even selected."""
     ctx: ControlContext = request.app.state.ctx
@@ -626,6 +679,7 @@ def create_control_app(
         Route("/control/v1/approvals/{id}/content", get_approval_content, methods=["GET"]),
         Route("/control/v1/approvals/{id}/approve", post_approve, methods=["POST"]),
         Route("/control/v1/approvals/{id}/reject", post_reject, methods=["POST"]),
+        Route("/control/v1/attempts/{id}/annotate", post_annotate_attempt, methods=["POST"]),
         Route("/control/v1/permits", get_permits, methods=["GET"]),
         Route("/control/v1/permits/{id}/revoke", post_revoke_permit, methods=["POST"]),
         Route("/control/v1/audit", get_audit, methods=["GET"]),

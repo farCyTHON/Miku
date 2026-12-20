@@ -1,0 +1,415 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Miku M4.5 \u2014 Current Implemented Architecture",
+    "output": "docs/architecture/miku-current-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/farCyTHON/Miku",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "1e99551165497050dc40717340634849ccaf2005"
+    }
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "MCP Client",
+      "sublabel": "fixed demo scenarios \u2014 not autonomous",
+      "pos": [
+        40,
+        120
+      ],
+      "size": [
+        150,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/demo/client.py",
+          "line": 1,
+          "end_line": 10,
+          "label": "fixed demo client"
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "type": "backend",
+      "label": "Streamable HTTP transport",
+      "sublabel": "Starlette + Uvicorn \u2014 /mcp on 127.0.0.1 only",
+      "pos": [
+        280,
+        120
+      ],
+      "size": [
+        180,
+        64
+      ],
+      "tag": "loopback",
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 309,
+          "end_line": 328,
+          "label": "starlette app"
+        },
+        {
+          "path": "src/miku/config.py",
+          "line": 45,
+          "end_line": 46,
+          "label": "host literal"
+        }
+      ]
+    },
+    {
+      "id": "authn",
+      "type": "security",
+      "label": "Bearer-token authentication",
+      "sublabel": "local bearer verifier, one scope",
+      "pos": [
+        560,
+        120
+      ],
+      "size": [
+        180,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 41,
+          "end_line": 70,
+          "label": "token verifier"
+        }
+      ]
+    },
+    {
+      "id": "tools",
+      "type": "backend",
+      "label": "MCP tool surface",
+      "sublabel": "list_files \u00b7 read_file \u00b7 write_file",
+      "pos": [
+        830,
+        120
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 284,
+          "end_line": 308,
+          "label": "three tools"
+        }
+      ]
+    },
+    {
+      "id": "dispatcher",
+      "type": "backend",
+      "label": "Gateway dispatcher",
+      "sublabel": "typed request, closed error codes only",
+      "pos": [
+        830,
+        300
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/gateway/server.py",
+          "line": 203,
+          "end_line": 252,
+          "label": "execute + failures"
+        }
+      ]
+    },
+    {
+      "id": "executor",
+      "type": "backend",
+      "label": "ToolExecutor",
+      "sublabel": "validate \u2192 authorize \u2192 reauthorize before I/O",
+      "pos": [
+        1100,
+        300
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/authorization/service.py",
+          "line": 154,
+          "end_line": 200,
+          "label": "execute flow"
+        }
+      ]
+    },
+    {
+      "id": "policy",
+      "type": "security",
+      "label": "DenyAllPolicyEngine",
+      "sublabel": "denies every request \u2014 no Cedar in production",
+      "pos": [
+        1095,
+        460
+      ],
+      "size": [
+        180,
+        64
+      ],
+      "tag": "DENY ALL",
+      "sources": [
+        {
+          "path": "src/miku/policy/deny.py",
+          "line": 22,
+          "end_line": 27,
+          "label": "deny all"
+        },
+        {
+          "path": "src/miku/app.py",
+          "line": 14,
+          "end_line": 16,
+          "label": "only engine"
+        }
+      ]
+    },
+    {
+      "id": "workspace",
+      "type": "backend",
+      "label": "Restricted workspace",
+      "sublabel": "NTFS handle-pinned, identity-checked files",
+      "pos": [
+        825,
+        460
+      ],
+      "size": [
+        180,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/workspace/sandbox.py",
+          "line": 28,
+          "end_line": 40,
+          "label": "workspace"
+        }
+      ]
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "label": "SQLite state store",
+      "sublabel": "boots, permits, attempts, hash-chained audit",
+      "pos": [
+        1020,
+        620
+      ],
+      "size": [
+        210,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/storage/database.py",
+          "line": 27,
+          "end_line": 30,
+          "label": "store file"
+        }
+      ]
+    },
+    {
+      "id": "startup",
+      "type": "backend",
+      "label": "miku-server startup",
+      "sublabel": "compose \u2192 verify integrity \u2192 recover \u2192 then listen",
+      "pos": [
+        280,
+        620
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/server_cli.py",
+          "line": 27,
+          "end_line": 69,
+          "label": "startup order"
+        }
+      ]
+    },
+    {
+      "id": "integrity",
+      "type": "security",
+      "label": "Startup integrity + recovery",
+      "sublabel": "workspace instance, tool fingerprints, recovery",
+      "pos": [
+        640,
+        620
+      ],
+      "size": [
+        260,
+        64
+      ],
+      "sources": [
+        {
+          "path": "src/miku/integrity/boot.py",
+          "line": 90,
+          "end_line": 110,
+          "label": "verify startup"
+        },
+        {
+          "path": "src/miku/server_cli.py",
+          "line": 52,
+          "end_line": 56,
+          "label": "recovery call"
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Single Windows host \u2014 loopback only, no external interface",
+      "wraps": [
+        "transport",
+        "authn",
+        "tools",
+        "dispatcher",
+        "executor",
+        "policy",
+        "workspace",
+        "store",
+        "startup",
+        "integrity"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Miku gateway process \u2014 trust boundary",
+      "wraps": [
+        "authn",
+        "tools",
+        "dispatcher",
+        "executor",
+        "policy",
+        "workspace"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "c1",
+      "from": "client",
+      "to": "transport",
+      "label": "POST /mcp",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c2",
+      "from": "transport",
+      "to": "authn",
+      "label": "bearer token",
+      "variant": "security"
+    },
+    {
+      "id": "c3",
+      "from": "authn",
+      "to": "tools"
+    },
+    {
+      "id": "c4",
+      "from": "tools",
+      "to": "dispatcher",
+      "label": "dispatch"
+    },
+    {
+      "id": "c5",
+      "from": "dispatcher",
+      "to": "executor",
+      "label": "ToolRequest"
+    },
+    {
+      "id": "c6",
+      "from": "executor",
+      "to": "policy",
+      "label": "evaluate every request",
+      "variant": "security"
+    },
+    {
+      "id": "c7",
+      "from": "executor",
+      "to": "workspace",
+      "label": "I/O only after Allow \u2014 never in production",
+      "variant": "dashed"
+    },
+    {
+      "id": "c8",
+      "from": "startup",
+      "to": "integrity",
+      "label": "before any listener",
+      "variant": "security"
+    },
+    {
+      "id": "c9",
+      "from": "integrity",
+      "to": "store",
+      "label": "verify+recover",
+      "variant": "dashed"
+    },
+    {
+      "id": "c10",
+      "from": "startup",
+      "to": "transport",
+      "label": "compose, then listen",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Production posture \u2014 deny all",
+      "items": [
+        "Every tool call \u2014 including reads \u2014 is denied with policy_denied before any filesystem access",
+        "No PermitGate, PermitService, or Cedar execution path is composed in production",
+        "miku-server exits non-zero and no listener starts if any startup integrity step fails"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Startup sequence (server_cli.py)",
+      "items": [
+        "1 validate TOML configuration + bearer token",
+        "2 create workspace root if missing (configuration-controlled)",
+        "3 open_store: ACL, instance lock, quick_check, FK + chain verification, migrations, checkpoint finalization",
+        "4 open RestrictedWorkspace on the pinned root handle",
+        "5 construct ToolExecutor(workspace) and the MCP server",
+        "6 verify_startup_integrity: workspace instance + tool fingerprints, new boot row",
+        "7 recover_interrupted_boot \u2014 reconcile prior unclean boots",
+        "8 build Starlette app, then uvicorn starts listening",
+        "9 close_boot on clean shutdown"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Entry points",
+      "items": [
+        "miku \u2014 foundation status command only; prints deny-all posture JSON, not a server",
+        "miku-server \u2014 the actual loopback MCP gateway (this diagram)",
+        "miku-demo-client \u2014 fixed non-autonomous demonstration scenarios",
+        "miku-operator \u2014 operator interface for the intended approval workflow (test compositions)"
+      ]
+    }
+  ]
+}

@@ -464,8 +464,12 @@ class Reservation:
 
 
 class PermitGate(Protocol):
-    """The executor-facing permit protocol (spec 13.2/16). Test compositions
-    inject the real PermitService; production never injects anything (I12)."""
+    """The executor-facing permit protocol (spec 13.2/16).
+
+    Since M4.6.2 (ADR-055), production Cedar composition injects the real
+    PermitService through the set-once DeferredPermitGate adapter — durable
+    audit coverage is mandatory whenever Cedar is active. The deny-all
+    composition still injects nothing. I12 is retired."""
 
     def lookup_and_reserve(
         self, request: ToolRequest, *, revision: str

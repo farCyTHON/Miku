@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from miku.authorization.deferred import DeferredPermitGate
 from miku.authorization.permits import PermitService, SecretRegistry
 from miku.authorization.service import ApprovalRequiredError, ToolExecutor
 from miku.domain.models import (
@@ -171,7 +172,13 @@ def permit_case(
     registry = SecretRegistry()
     service = PermitService(case.store, registry=registry, boot=boot)
     policy = PermittingPolicy(revision=boot.policy_revision)
-    executor = ToolExecutor(case.workspace, policy_engine=policy, permits=service)
+    # M4.6.2: the executor is wired through the DeferredPermitGate adapter — the
+    # exact production composition shape — so the entire permit/adversarial
+    # suite exercises delegation, not only the direct service. The case still
+    # exposes the service for control-plane operations (approval, inspection).
+    deferred = DeferredPermitGate()
+    deferred.initialize(service)
+    executor = ToolExecutor(case.workspace, policy_engine=policy, permits=deferred)
     operator_id = str(uuid.uuid4())
     credential = "op1_" + "P" * 43
     add_operator(

@@ -18,6 +18,8 @@ class LogEvent(StrEnum):
     UNSTRUCTURED_SUPPRESSED = "unstructured_suppressed"
     STORE_INTEGRITY_FAILURE = "store_integrity_failure"
     RECOVERY_ALERT = "recovery_alert"
+    CONTROL_PLANE_TERMINATED = "control_plane_terminated"
+    CONTROL_PLANE_SHUTDOWN_INCOMPLETE = "control_plane_shutdown_incomplete"
 
 
 class LogPayload(StrictModel):

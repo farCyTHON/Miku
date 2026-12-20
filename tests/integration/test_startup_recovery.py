@@ -35,7 +35,7 @@ def test_recovery_completes_before_uvicorn_listener_starts(tmp_path, monkeypatch
     config = write_server_config(tmp_path)
     order = []
 
-    def recovery(store, workspace, boot):
+    def recovery(store, workspace, boot, **_kwargs):
         order.append("recovery")
 
     def uvicorn_run(*args, **kwargs):
@@ -52,7 +52,7 @@ def test_recovery_failure_prevents_listener_startup(tmp_path, monkeypatch):
     config = write_server_config(tmp_path)
     called = []
 
-    def failing_recovery(store, workspace, boot):
+    def failing_recovery(store, workspace, boot, **_kwargs):
         raise RecoveryError(RecoveryFailure.WORKSPACE_UNAVAILABLE)
 
     def uvicorn_run(*args, **kwargs):
@@ -97,7 +97,7 @@ def record_startup_order(monkeypatch, order, *, fail_post_migration=False):
         order.append("startup_integrity")
         return await original_integrity(*args, **kwargs)
 
-    def recovery(store, workspace, boot):
+    def recovery(store, workspace, boot, **_kwargs):
         order.append("recovery")
 
     def app(*args, **kwargs):
