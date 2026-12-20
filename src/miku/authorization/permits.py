@@ -74,6 +74,7 @@ class ApprovalFailure(StrEnum):
     NOT_FOUND = "not_found"
     STORE_ERROR = "store_error"
     POLICY_DENIED = "policy_denied"
+    CONTENT_NOT_RETRIEVED = "content_not_retrieved"
 
 
 class ApprovalServiceError(ValueError):
@@ -270,6 +271,23 @@ class ApprovalService:
             raise ApprovalServiceError(ApprovalFailure.STORE_ERROR)
         return content, digest
 
+    def retrieve_content_for_review(
+        self, approval_id: str, *, operator_id: str, boot: BootState
+    ) -> tuple[bytes, str]:
+        """Serve one approval's exact content to one operator and record it.
+
+        The digest-verified read comes first; the durable retrieval record
+        commits second; only then are the bytes returned. A failed read leaves
+        no record, and a record that cannot be written returns no bytes — so a
+        record exists exactly when the content was produced for that operator.
+        That record is what ``approve`` later requires (ADR-058).
+        """
+        content, digest = self.read_pending_content(approval_id)
+        repositories.record_content_retrieval(
+            self._store, approval_id=approval_id, operator_id=operator_id, boot_id=boot.boot_id
+        )
+        return content, digest
+
     # -- A2/A3 echo and staleness gates ------------------------------------------
 
     def _pending_or_fail(self, approval_id: str, boot: BootState) -> dict[str, object]:
@@ -315,7 +333,9 @@ class ApprovalService:
     ) -> str:
         """A2: verify echoes and freshness, then issue exactly one permit.
 
-        A wrong echo returns ``echo_mismatch`` without any state mutation. On
+        A wrong echo returns ``echo_mismatch`` without any state mutation, and
+        so does a decision by an operator with no recorded retrieval of this
+        approval's content (``content_not_retrieved``, ADR-058). On
         success the decision, permit insertion, transition record and audit all
         commit in one transaction; the secret registry entry is added only after
         that commit, and issuance failure there is fatal-closed (I10).
@@ -342,18 +362,23 @@ class ApprovalService:
         )
         secret = secrets.token_bytes(PERMIT_SECRET_BYTES)
         secret_hash = canonical.permit_secret_hash(secret, binding.digest)
-        repositories.approve_approval(
-            self._store,
-            approval_id=approval_id,
-            operator_id=operator_id,
-            permit=repositories.PermitInsertFields(
-                permit_id=permit_id,
-                binding_digest=binding.digest,
-                secret_hash=secret_hash,
-                issued_at=now,
-                expires_at=binding.expires_at_ms,
-            ),
-        )
+        try:
+            repositories.approve_approval(
+                self._store,
+                approval_id=approval_id,
+                operator_id=operator_id,
+                permit=repositories.PermitInsertFields(
+                    permit_id=permit_id,
+                    binding_digest=binding.digest,
+                    secret_hash=secret_hash,
+                    issued_at=now,
+                    expires_at=binding.expires_at_ms,
+                ),
+            )
+        except StoreError as error:
+            if error.code is StoreFailure.CONTENT_NOT_RETRIEVED:
+                raise ApprovalServiceError(ApprovalFailure.CONTENT_NOT_RETRIEVED) from None
+            raise
         # Registry insertion strictly after commit; the plaintext secret is
         # dropped here, having never left this frame except into its one hash.
         from miku.domain.permits import PERMIT_TTL_SECONDS

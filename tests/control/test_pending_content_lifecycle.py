@@ -46,6 +46,7 @@ def _echo(case, approval_id: str) -> tuple[str, str]:
 
 def _approve(service, case, boot, approval_id: str) -> str:
     echo_intent, echo_content = _echo(case, approval_id)
+    service.retrieve_content_for_review(approval_id, operator_id=_operator(case), boot=boot)
     return service.approve(
         approval_id,
         operator_id=_operator(case),

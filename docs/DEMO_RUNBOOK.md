@@ -79,6 +79,43 @@ the chain. `admin` manages revocation. Roles are assigned at provisioning and
 never through any endpoint. In practice, provision one operator with the roles
 the demonstration needs (e.g. `approver,auditor`).
 
+### Securing the configuration file (enforced since ADR-058)
+
+`miku-server` now **refuses to start** unless the TOML configuration file —
+which holds the MCP bearer token — is private to its operator. The exact,
+enforced rule: the file must be a regular file (never a symlink, junction or
+other reparse point), its owner must be you, SYSTEM or Administrators, and
+its access-control list may grant access only to those principals. Anything
+else fails startup with the closed `configuration_rejected` log event; the
+server never prints the path or the token.
+
+**Recommended storage.** Keep the file inside your operator-private profile,
+for example `%USERPROFILE%\miku\miku.toml`, and point `--config` at it. A
+fresh file created there normally passes validation without further work,
+because the profile directory is already private.
+
+**Migrating an existing file in place.** If the file currently lives in a
+shared or project directory, either move it into the private location above
+(recommended) or tighten it where it is:
+
+```
+icacls miku.toml /inheritance:r
+icacls miku.toml /grant:r "%USERNAME%:F"
+icacls miku.toml
+```
+
+The first command strips inherited entries (which on shared directories grant
+access to other users or groups); the second grants full control to you
+alone. The third prints the result — verify it lists only your account (and,
+at most, SYSTEM or Administrators) before restarting the server. If the file
+was replaced by a symlink at any point, replace it with a real file: symlinked
+configurations are refused rather than followed.
+
+**Compatibility note.** This is a deliberate breaking change: setups that
+kept the configuration in a shared project directory fail closed at startup
+until the file is moved or hardened. There is no environment variable or flag
+that skips the check.
+
 ### The workflow, step by step
 
 1. **Stop the gateway.** Provisioning is impossible while it runs: the
@@ -112,21 +149,29 @@ the demonstration needs (e.g. `approver,auditor`).
 6. **Inspect pending approvals:** `GET /control/v1/approvals?state=PENDING_APPROVAL`
    with `Authorization: Bearer <session_token>`. Metadata only — content is
    never in list responses.
-7. **Review the exact write before deciding:**
+7. **Retrieve the exact write before deciding:**
    `GET /control/v1/approvals/{id}/content` (approver-only) returns the exact
    pending bytes and their domain-separated digest. Verify the digest
-   independently if the demonstration calls for it. Always perform this step:
-   the system does not force it. The two echo values are also present in the
-   approval metadata, so the echo proves *which* request is being decided,
-   not that its content was read.
+   independently if the demonstration calls for it. This step is mandatory,
+   not procedural: since ADR-058 the approval itself is refused unless this
+   operator has retrieved exactly this approval's content. The retrieval is
+   recorded in durable audit *before* the bytes are served — the record
+   proves the content was produced for your session; it does not prove you
+   read or understood it. Read it. The two echo values are also present in
+   the approval metadata, so the echo proves *which* request is being
+   decided, never that its content was reviewed.
 8. **Approve or reject with both echoes.** Approval:
    `POST /control/v1/approvals/{id}/approve` with body
    `{"intent_hash": "...", "content_sha256": "..."}` copied exactly from the
    metadata and content responses. Rejection adds a closed `reason_code` (one
    of `content_unsafe`, `path_unsafe`, `intent_suspicious`,
    `no_longer_needed`). A wrong echo changes nothing and returns 409, so a
-   decision can never land on a request other than the one named. Reviewing
-   the content first remains the approver's responsibility (step 7).
+   decision can never land on a request other than the one named. Approval
+   without step 7 returns `409 content_not_retrieved` and changes nothing —
+   viewing the metadata, having another approver retrieve the content, or
+   having retrieved a different approval's content never substitutes.
+   Rejection stays available without retrieval because rejection can never
+   authorize execution.
 9. **Let the original MCP session redeem.** The permit binds the exact agent,
    session, workspace, policy revision, and canonical arguments. The demo
    client simply repeats the identical `write_file` call through the *same*
@@ -181,3 +226,4 @@ never perform `write_file` in any composition.
 - The MVP protects only the Miku-managed local filesystem tools.
 - The local prototype is not a hardened OS sandbox and assumes the host machine is not compromised.
 - It reduces the impact of prompt injection by constraining tool execution; it does not prove that prompt injection can never influence a model.
+- The enforced content retrieval proves the exact bytes were produced for the operator's session before approval; no software can prove the operator read or understood them. Approval is a human judgment the system cannot outsource.

@@ -24,6 +24,8 @@ from miku.audit.chain import (
     AuditPayload,
     BootStartedPayload,
     CommitIssuedPayload,
+    ControlReadPayload,
+    ControlResource,
     EmptyPayload,
     ExecutionCommittedPayload,
     ExecutionFailedPayload,
@@ -2430,6 +2432,69 @@ def get_pending_content_row(store: StateStore, *, approval_id: str) -> tuple[byt
 # --- M4.3 approval decisions (A2/A3), permit queries and restart sweep -----------
 
 
+def _content_retrieval_payload() -> ControlReadPayload:
+    """The one payload that records a successful pending-content retrieval."""
+    return ControlReadPayload(resource=ControlResource.APPROVAL_CONTENT, result_count=1)
+
+
+def record_content_retrieval(
+    store: StateStore, *, approval_id: str, operator_id: str, boot_id: str
+) -> None:
+    """Durably record that one operator was served one approval's content.
+
+    This event is the evidence A2 requires (ADR-058): a ``control_read`` of
+    ``approval_content`` carrying the approval, the operator and the boot. It
+    is appended only after the caller unprotected the content and verified its
+    digest, and it must commit before the content is returned: if it cannot be
+    written, nothing was retrieved. It records that the content was served to
+    the operator's session — never that a human read or understood it.
+    """
+    approval_id, operator_id, boot_id = _uuid(approval_id), _uuid(operator_id), _uuid(boot_id)
+    try:
+        with store.write_tx() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM approval_requests WHERE approval_id = ?", (approval_id,)
+            ).fetchone()
+            if row is None:
+                raise StoreError(StoreFailure.INVALID_INPUT)
+            append_event(
+                conn,
+                at=store.now_ms(),
+                boot_id=boot_id,
+                event_type=AuditEventType.CONTROL_READ,
+                actor_kind=ActorKind.OPERATOR,
+                payload=_content_retrieval_payload(),
+                actor_id=operator_id,
+                approval_id=approval_id,
+            )
+    except BaseException as error:
+        raise _store_error(error) from None
+
+
+def _content_retrieval_recorded(
+    conn: sqlite3.Connection, *, approval_id: str, operator_id: str
+) -> bool:
+    """Whether this operator retrieved exactly this approval's content this boot.
+
+    Every column that matters is bound: the event type and the exact canonical
+    payload separate a content retrieval from every other read (metadata views
+    carry a different resource and no approval id); ``approval_id`` separates
+    approvals; ``actor_id`` separates operators; and the boot must be the
+    approval's own boot, so nothing recorded before a restart counts. Pending
+    content is immutable per approval, so a retrieval of this approval is a
+    retrieval of the content being decided.
+    """
+    payload = canonical.canonical_mj1(_content_retrieval_payload().model_dump(mode="json"))
+    row = conn.execute(
+        "SELECT 1 FROM audit_events e JOIN approval_requests a ON a.approval_id = e.approval_id"
+        " WHERE e.approval_id = ? AND e.event_type = 'control_read'"
+        " AND e.actor_kind = 'operator' AND e.actor_id = ?"
+        " AND e.boot_id = a.boot_id AND e.payload_mj1 = ? LIMIT 1",
+        (approval_id, operator_id, payload),
+    ).fetchone()
+    return row is not None
+
+
 @dataclass(frozen=True)
 class PermitInsertFields:
     """Trusted inputs for the single permit an A2 approval may create."""
@@ -2454,7 +2519,9 @@ def approve_approval(
     one row transitioning out of PENDING_APPROVAL is an illegal transition and
     rolls back, so two simultaneous decisions can never produce two permits.
     Echo verification, expiry and staleness are the service layer's job; this
-    transaction additionally re-checks expiry against the database clock.
+    transaction additionally re-checks expiry against the database clock and
+    requires the deciding operator's recorded retrieval of this approval's
+    content (ADR-058) — the authoritative check, not the HTTP route.
     """
     approval_id = _uuid(approval_id)
     operator_id = _uuid(operator_id)
@@ -2469,6 +2536,13 @@ def approve_approval(
             )
             if cursor.rowcount != 1:
                 raise StoreError(StoreFailure.ILLEGAL_TRANSITION)
+            # ADR-058: inside the deciding transaction, so the evidence and
+            # the decision are judged against the same durable state. A miss
+            # rolls the transition back; the approval stays pending.
+            if not _content_retrieval_recorded(
+                conn, approval_id=approval_id, operator_id=operator_id
+            ):
+                raise StoreError(StoreFailure.CONTENT_NOT_RETRIEVED)
             row = conn.execute(
                 "SELECT boot_id, intent_hash, gateway_id, agent_id, session_id, workspace_id,"
                 " workspace_instance_id, tool, tool_fingerprint, tool_set_fingerprint,"

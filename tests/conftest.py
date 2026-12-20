@@ -214,6 +214,11 @@ class GatewayCase:
         assert self.permits is not None and self.operator_id is not None
         row = get_approval_row(self.store, approval_id=approval_id)  # type: ignore[arg-type]
         assert row is not None
+        self.permits.retrieve_content_for_review(
+            approval_id,
+            operator_id=self.operator_id,
+            boot=self.boot,  # type: ignore[arg-type]
+        )
         return self.permits.approve(
             approval_id,
             operator_id=self.operator_id,
@@ -327,6 +332,9 @@ def gateway_case(
                 executor.execute(seed_request())
             except ApprovalRequiredError as seed_error:
                 row = get_approval_row(store, approval_id=seed_error.approval_id)
+                permit_service.retrieve_content_for_review(
+                    seed_error.approval_id, operator_id=operator_id, boot=boot
+                )
                 permit_service.approve(
                     seed_error.approval_id,
                     operator_id=operator_id,

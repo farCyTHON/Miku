@@ -188,6 +188,7 @@ def test_correct_echo_approves_and_issues_exactly_one_permit(env):
     operator_id = _operator(case)
     outcome = service.request_approval(write_request(case, boot), boot)
     echo_intent, echo_content = _echo(case, outcome.approval_id)
+    service.retrieve_content_for_review(outcome.approval_id, operator_id=_operator(case), boot=boot)
     permit_id = service.approve(
         outcome.approval_id,
         operator_id=operator_id,
@@ -341,6 +342,7 @@ def test_revoke_removes_registry_entry(env):
     operator_id = _operator(case)
     outcome = service.request_approval(write_request(case, boot), boot)
     echo_intent, echo_content = _echo(case, outcome.approval_id)
+    service.retrieve_content_for_review(outcome.approval_id, operator_id=_operator(case), boot=boot)
     permit_id = service.approve(
         outcome.approval_id,
         operator_id=operator_id,
@@ -365,6 +367,7 @@ def test_restart_sweep_cancels_and_revokes_prior_boot(tmp_path):
         get_approval_row(case.store, approval_id=outcome.approval_id)["intent_hash"],
         get_approval_row(case.store, approval_id=outcome.approval_id)["content_sha256"],
     )
+    service.retrieve_content_for_review(outcome.approval_id, operator_id=_operator(case), boot=boot)
     permit_id = service.approve(
         outcome.approval_id,
         operator_id=operator_id,
@@ -411,6 +414,7 @@ def test_audit_failure_rolls_back_decision(env, monkeypatch):
     case, boot, registry, service = env
     outcome = service.request_approval(write_request(case, boot), boot)
     echo_intent, echo_content = _echo(case, outcome.approval_id)
+    service.retrieve_content_for_review(outcome.approval_id, operator_id=_operator(case), boot=boot)
     import miku.storage.repositories as repos
 
     original = repos.append_event

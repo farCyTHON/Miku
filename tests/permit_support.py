@@ -100,6 +100,10 @@ class PermitCase:
         """The real A2 operator decision with genuine echo digests."""
         row = get_approval_row(self.integrity.store, approval_id=approval_id)
         assert row is not None
+        # The genuine operator workflow: retrieve the content, then decide.
+        self.service.retrieve_content_for_review(
+            approval_id, operator_id=self.operator_id, boot=self.boot
+        )
         return self.service.approve(
             approval_id,
             operator_id=self.operator_id,

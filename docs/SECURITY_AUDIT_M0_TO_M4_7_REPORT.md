@@ -338,3 +338,18 @@ No Critical, High or Medium finding was identified, and both confirmed vulnerabi
 4. Put the gates in CI.
 
 Passing tests are not the basis for this verdict; the probes in sections 4–6 are. Equally, this audit is one pass by one reviewer with the coverage limits listed in section 7, and it does not show that Miku is free of vulnerabilities.
+
+## 10. Addendum — conditions resolution (2026-12-20, same branch, uncommitted)
+
+*This section was added after the audit closed. Sections 1–9 above are unchanged and describe the audit-time state; where they conflict with this addendum, this addendum is newer.*
+
+Three of the four verdict conditions are now resolved in code; the fourth (independent human review) remains open by nature:
+
+1. **AUD-06 — configuration-file permissions: FIXED.** `miku-server` loads configuration exclusively through `load_private_settings`, which enforces the policy-file rule on the TOML that holds the MCP bearer token: regular file, no reparse points, owner limited to the current user/SYSTEM/Administrators, DACL limited to those principals, bounded single read, device/inode identity and permissions re-validated with the handle still open — all before anything is parsed, failing closed with a reason-coded `ConfigurationError` that never discloses path or token. No environment or CLI bypass exists. Regression evidence: `tests/security/test_config_file_security.py` (22 tests). Compatibility: deliberately breaking for configurations kept in shared directories; the migration path is documented in the demo runbook. Decision record: ADR-058.
+2. **Read-before-decide: ENFORCED.** The authoritative approve transaction now requires durable audit evidence that the deciding operator was served exactly this approval's content this boot — separating content retrieval from metadata views, one approval and one operator from another, and current from stale content. The record commits before any content byte is produced, so it exists exactly when content was produced; it does not claim human comprehension. Rejection deliberately does not require retrieval. Regression evidence: `tests/control/test_content_retrieval_before_approval.py`. Decision record: ADR-058.
+3. **Independent review: STILL OPEN.** Nothing in this addendum substitutes for a reviewer who did not write M4.6–M4.7 or this remediation.
+4. **CI: IMPLEMENTED.** `.github/workflows/ci.yml` runs every quality gate on a Windows runner for each push and pull request with SHA-pinned actions, minimal token permissions and no secrets. The workflow is validated locally (syntax, action inputs, pinned revisions, every gate command) but has not yet executed on a GitHub-hosted runner — the first real run happens when the branch is pushed.
+
+The AUD-04 truth pin was re-expressed as `test_echoes_are_metadata_and_echo_identity_is_not_content_review` in the same module: the original pin demonstrated approval from metadata-only echoes, which is exactly the behavior the retrieval requirement now forbids, so the pin now records the separation — echoes remain metadata visible to every role, echo identity is not content review, and retrieval is what forces production of the bytes.
+
+Additionally, `config.py` joined the integrity-tripwire reviewed set as the configuration enforcement point, with the four remediated files re-baselined; `implementation.version` stays 2 for the reasons recorded in ADR-058. The updated verdict and complete evidence are in `docs/SECURITY_AUDIT_CONDITIONS_REPORT.md`.

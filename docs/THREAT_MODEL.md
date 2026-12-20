@@ -308,7 +308,7 @@ exists. The exposure accepted and the mitigations proven:
 | Cross-plane credential confusion | Disjoint credential grammars and disjoint verifier tables; the MCP bearer at the control plane and an operator session at the MCP plane both fail — proven both directions in the negative matrix |
 | Port squatting / denial-of-approval | Squatting is detected at startup and is fatal before the MCP listener starts; mid-run control-plane death degrades approval availability only — the gateway continues, the death is recorded through the closed operational log, and no security invariant weakens because approvals fail closed naturally. Local process control remains inside the accepted attacker envelope |
 | Operator session theft on the operator's machine | Inside the local-attacker residual envelope; bounded by idle/absolute session expiry and revoked wholesale at every restart (boot binding) |
-| Approval of hostile content by a careless operator | Echo binding ties the decision to exactly the stored intent and content digest (no view/approve race); content reading is approver-only. It does **not** force the approver to retrieve the content: both echo values are approval metadata visible to every role, so an approver can decide without reading (security audit AUD-04, pinned by `test_echo_binding_proves_identity_of_the_decision_not_that_content_was_read`). Review is a procedural duty in the runbook; enforcing read-before-decide is an open design decision (ADR-057). The system never claims approval is a safety proof |
+| Approval of hostile content by a careless operator | Echo binding ties the decision to exactly the stored intent and content digest (no view/approve race); content reading is approver-only. Since ADR-058 the approve transition itself refuses unless durable audit already records this operator's retrieval of exactly this approval's content this boot — enforced inside the deciding transaction, not the HTTP route. The record proves the exact bytes were produced for the operator's session; it cannot prove a human read or understood them (security audit AUD-04, pinned by `test_echoes_are_metadata_and_echo_identity_is_not_content_review`). The system never claims approval is a safety proof |
 | Blind or mistaken operator annotation | Annotation is audit-only and additive: it cannot mutate attempt, permit, or filesystem state by construction (the transition contains no UPDATE). A wrong annotation is itself evidence and correctable only by a further additive annotation — never by erasure |
 | Annotation vocabulary confusion | Operator and recovery annotation vocabularies are disjoint closed enums enforced at the payload model and again by an exact-type runtime check in the transition; a recovery reason submitted by an operator is rejected before any store access |
 | Pending-content confidentiality at rest | DPAPI user-scope protection with per-row entropy — pre-existing, unchanged; annotation payloads carry no content, no credentials, no paths |
@@ -321,6 +321,33 @@ Remaining limits:
   implemented exactly).
 - Remote operation, multi-agent authentication, and the TUI remain future
   milestones and are explicitly non-goals here.
+
+## Audit-conditions remediation evidence and remaining limits
+
+The two open conditions of the M0–M4.7 security audit are now enforced in code
+(ADR-058), and the verification gates themselves run in CI:
+
+| New or changed consideration | Treatment and evidence |
+|---|---|
+| Configuration file holding the MCP bearer token readable or writable by other principals | `miku-server` refuses startup unless the file passes the same owner-and-DACL rule as the state directory and policy files: owner must be the current user, SYSTEM or Administrators; every DACL entry limited to those principals; regular file; no reparse point; bounded 64 KiB read; device/inode identity and permissions re-validated while the handle is open, mirroring the policy-file loading sequence (AUD-06). Validation runs before anything in the file is parsed or trusted; failure is a closed reason code that never carries the path or the token. No environment variable or CLI bypass exists. Positive and negative coverage in `tests/security/test_config_file_security.py` |
+| Approval granted without the operator retrieving the content | The authoritative approve transaction requires a durable `control_read` audit record whose payload, approval id, operator id and boot all bind exactly this decision; metadata-only viewing, another operator's retrieval, another approval's retrieval and pre-restart retrieval all fail closed with `content_not_retrieved` and no state mutation. The record commits before any content byte is served, so it exists exactly when content was produced. Honest limitation: the record proves production of the bytes to the operator's session, never human comprehension. Adversarial coverage in `tests/control/test_content_retrieval_before_approval.py` |
+| Verification gates existing only as a local habit | `.github/workflows/ci.yml` runs every gate — lock consistency, frozen sync, full pytest, ruff format, ruff lint, strict mypy, integrity tripwire, pip-audit over the locked runtime closure — on a Windows runner for every push and pull request, with SHA-pinned third-party actions, minimal token permissions, no secrets, and no continue-on-error step |
+
+Remaining limits:
+- The configuration permission check is by path: a same-user process can still
+  replace the file before the validation sequence runs. The device/inode and
+  re-validation steps close substitution *inside* the sequence, not prior
+  tampering — the same residual policy files already carry, inside the accepted
+  local-attacker envelope.
+- Client tools (operator CLI, demo client) read the configuration without
+  re-checking permissions; the protection holds because the server refuses any
+  file a client could meaningfully misuse, and the check binds the server's
+  trust decision.
+- Rejection deliberately does not require prior retrieval: rejection can never
+  authorize execution, so the friction would buy nothing.
+- CI runs Windows only, matching the platform the handle backend supports;
+  the POSIX skip behavior of platform-specific tests is unchanged and honestly
+  reported.
 
 ## Non-goals and claims to avoid
 - Do not claim Miku prevents prompt injection. It enforces boundaries on tool execution even if a model is manipulated.

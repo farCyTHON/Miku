@@ -184,35 +184,39 @@ def test_each_saturation_episode_is_audited_exactly_once(env):
     assert _count(case, "operator_login_failed") == 12
 
 
-# --- AUD-04: what the echo binding proves, pinned ------------------------------
+# AUD-04 is now enforced, not merely pinned: see
+# tests/control/test_content_retrieval_before_approval.py (ADR-058).
+def test_echoes_are_metadata_and_echo_identity_is_not_content_review(env):
+    """AUD-04 truth pin, re-expressed after ADR-058.
 
-
-def test_echo_binding_proves_identity_of_the_decision_not_that_content_was_read(env):
-    """The echoes are approval metadata, visible to every authenticated role.
-
-    Echo binding guarantees the decision applies to exactly the stored intent
-    and content digest (no view/approve race). It does not, and is not
-    documented to, force the approver to retrieve the content first.
+    Both echo values remain approval metadata visible to every role, and the
+    content never is — so echo binding proves *which* request a decision
+    names, never that its content was reviewed. What now forces the exact
+    bytes to be produced for the approver's session is the retrieval
+    requirement, and this test pins the separation: metadata-only echoes are
+    refused with ``content_not_retrieved``, and the role control is unchanged.
     """
     case, boot, service, credentials, port = env
     outcome = service.request_approval(write_request(case, boot, content="reviewed?"), boot)
     viewer = _headers(port, credentials["viewer"][1])
     listed = httpx.get(f"{_base(port)}/control/v1/approvals", headers=viewer, timeout=10).json()
     row = next(item for item in listed["approvals"] if item["approval_id"] == outcome.approval_id)
+    # The echoes are metadata any role can read; the content is not metadata at all.
     assert "content" not in row
+    assert row["intent_hash"] and row["content_sha256"]
     approver = _headers(port, credentials["approver"][1])
-    decided = httpx.post(
+    refused = httpx.post(
         f"{_base(port)}/control/v1/approvals/{outcome.approval_id}/approve",
         headers=approver,
         json={"intent_hash": row["intent_hash"], "content_sha256": row["content_sha256"]},
         timeout=10,
     )
-    assert decided.status_code == 200
-    assert _count(case, "control_read") >= 1
+    # Metadata-only echoes no longer suffice: retrieval is the missing evidence.
+    assert refused.status_code == 409
+    assert refused.json()["error"] == "content_not_retrieved"
     # A viewer holding the same echoes still cannot decide: the role is the control.
-    second = service.request_approval(write_request(case, boot, path="b.txt"), boot)
     denied = httpx.post(
-        f"{_base(port)}/control/v1/approvals/{second.approval_id}/approve",
+        f"{_base(port)}/control/v1/approvals/{outcome.approval_id}/approve",
         headers=viewer,
         json={"intent_hash": row["intent_hash"], "content_sha256": row["content_sha256"]},
         timeout=10,

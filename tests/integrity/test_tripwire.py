@@ -102,6 +102,27 @@ import pytest
 # review. No tool contract, permit, approval, execution or audit-chain
 # semantics changed, so implementation.version stays 2 and the manifest is
 # unchanged.
+# Audit-conditions remediation (ADR-058, AUD-06): config.py is ADDED to the
+# reviewed set — load_private_settings is the enforcement point that validates
+# the ownership, type, reparse status and DACL of the configuration file
+# holding the MCP bearer token before anything in it is trusted, so a silent
+# weakening of that validation must trip review. server_cli.py is re-baselined
+# for consuming load_private_settings with a closed reason-coded rejection;
+# repositories.py for the additive record_content_retrieval transition and the
+# in-transaction retrieval-evidence check inside approve_approval; permits.py
+# for the additive retrieve_content_for_review service and the closed
+# CONTENT_NOT_RETRIEVED failure mapping; control_api/app.py for routing the
+# content endpoint through the retrieval-recording service and the closed 409
+# content_not_retrieved decision response. storage/errors.py gained exactly
+# one closed enum member and stays outside the reviewed set: it carries no
+# enforcement logic, and every consumer of the vocabulary is already reviewed.
+# implementation.version stays 2: the fingerprinted tool contract is unchanged
+# (same catalog, schemas and approval-required mapping), no executor,
+# workspace, permit-redemption or audit-chain behavior changed, and spec 11.5
+# scopes the version to the execution implementation — the retrieval
+# requirement is an operator-workflow precondition inside the control plane,
+# invisible to the MCP contract, so a bump would invalidate pending permits
+# against fingerprints whose security meaning did not change.
 # Recompute with LF normalization when a reviewed change lands.
 EXPECTED_HASHES: dict[str, str] = {
     "src/miku/audit/chain.py": (
@@ -114,13 +135,13 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:b124af4fb205c9c89be704faa663080620aade28dac3948a46f5ffcc70ae20e9"
     ),
     "src/miku/authorization/permits.py": (
-        "sha256:c014786425f962a8fc636901cf1961936a582c47654211a33026f216449cb102"
+        "sha256:856c9a29a91d0778d8c89743ebf48a59e0d832510859834d1b6d2a9fa1651ed6"
     ),
     "src/miku/authorization/deferred.py": (
         "sha256:74172c29c2c548ed2a180509301dfffa85fa007cd269890cea011e580fff2096"
     ),
     "src/miku/server_cli.py": (
-        "sha256:09a87dd36babbf939c3312f0cf30f20e84ab249fde34519663e9f5ad236956ec"
+        "sha256:86848ef18c54c4840d8cd938595c244b0d13d2339462b30a1e071f0b246f5238"
     ),
     "src/miku/logging.py": (
         "sha256:3cd7bee29e9449c55b8216349d5b7596b4ba81587b99155da033d0e75eec2f76"
@@ -132,7 +153,7 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:701f363b1a0bd6bc9f1bb56a3c1fb5db4c520262dfda5ed1c0c174892748ab08"
     ),
     "src/miku/storage/repositories.py": (
-        "sha256:7c07603452bc44cdfee428557a17c7b80469bebac3950150f38ac527bbdd88c6"
+        "sha256:cf44a660dae5943f7db5ab0b53d14e4384e6d6700cbed2b8dcf5ab87829f006a"
     ),
     "src/miku/storage/database.py": (
         "sha256:1b9a7370f7eb507884aac653be2efed5aed90254e4bfeb6c6d4510be59b69b49"
@@ -147,10 +168,13 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:6a791baa3e8fb453d5d78cb8a756173327f2deb27d757282dbb82596113e09fb"
     ),
     "src/miku/control_api/app.py": (
-        "sha256:df7db84167ac4cb041e76e1c2663b04068107046ff2e2a7b8556803201e05658"
+        "sha256:8f2f6d837adb8ee2d759d721775f5bf7a8637a2e6c65ffe8f736a676e1783d0c"
     ),
     "src/miku/control_api/auth.py": (
         "sha256:5d520bd2755c3a61f432942ec25718079cfe67efe53e29a0e7ca72bb93d56a73"
+    ),
+    "src/miku/config.py": (
+        "sha256:4d9659eaef9e662b23d4ff6b847a286b7f7e96d9ebf9a92bd38eff2cdfb0117b"
     ),
     "src/miku/gateway/server.py": (
         "sha256:7e827b25b1e1f408e68dce1de03d27f24b1299236a6ff944401bda52543f3f3a"

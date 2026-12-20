@@ -361,7 +361,11 @@ async def get_approval_content(request: Request) -> Response:
         return _deny(ctx, actor_id=session.operator_id, capability=ControlCapability.READ_CONTENT)
     approval_id = request.path_params["id"]
     try:
-        content, digest = ctx.service.read_pending_content(approval_id)
+        # The retrieval record commits before any byte is returned; it is the
+        # evidence the approve transition requires (ADR-058).
+        content, digest = ctx.service.retrieve_content_for_review(
+            approval_id, operator_id=session.operator_id, boot=ctx.boot
+        )
     except ApprovalServiceError as service_error:
         if service_error.code is ApprovalFailure.NOT_FOUND:
             return _error(404, "not_found")
@@ -375,12 +379,6 @@ async def get_approval_content(request: Request) -> Response:
         text = content.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         return _error(500, "store_unavailable")
-    try:
-        _read_audit(
-            ctx, resource=ControlResource.APPROVAL_CONTENT, count=1, actor_id=session.operator_id
-        )
-    except StoreError:
-        return _error(500, "store_unavailable")
     return JSONResponse({"content": text, "content_sha256": digest})
 
 
@@ -389,6 +387,8 @@ def _decision_error(code: ApprovalFailure) -> JSONResponse:
         return _error(404, "not_found")
     if code is ApprovalFailure.ECHO_MISMATCH:
         return _error(409, "echo_mismatch")
+    if code is ApprovalFailure.CONTENT_NOT_RETRIEVED:
+        return _error(409, "content_not_retrieved")
     if code is ApprovalFailure.NOT_PENDING:
         return _error(409, "not_pending")
     if code is ApprovalFailure.EXPIRED:
@@ -399,7 +399,8 @@ def _decision_error(code: ApprovalFailure) -> JSONResponse:
 
 
 async def post_approve(request: Request) -> Response:
-    """A2: both echoes must match; a mismatch changes nothing and returns 409."""
+    """A2: both echoes must match and this operator must have retrieved the
+    content; either miss changes nothing and returns 409."""
     ctx: ControlContext = request.app.state.ctx
     session, error = await _auth(request)
     if error is not None:
@@ -427,7 +428,10 @@ async def post_approve(request: Request) -> Response:
             echo_content_sha256=echo_content,
         )
     except ApprovalServiceError as service_error:
-        if service_error.code is ApprovalFailure.ECHO_MISMATCH:
+        if service_error.code in (
+            ApprovalFailure.ECHO_MISMATCH,
+            ApprovalFailure.CONTENT_NOT_RETRIEVED,
+        ):
             with contextlib.suppress(StoreError):
                 _deny(
                     ctx, actor_id=session.operator_id, capability=ControlCapability.DECIDE_APPROVAL

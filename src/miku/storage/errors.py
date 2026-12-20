@@ -24,6 +24,7 @@ class StoreFailure(StrEnum):
     COMMIT_GATE_REFUSED = "commit_gate_refused"
     WORKSPACE_MISMATCH = "workspace_mismatch"
     TOOL_CONTRACT_MISMATCH = "tool_contract_mismatch"
+    CONTENT_NOT_RETRIEVED = "content_not_retrieved"
 
 
 class StoreErrorDetail(StrEnum):

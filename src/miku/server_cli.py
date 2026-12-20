@@ -13,7 +13,7 @@ from miku.authorization.deferred import DeferredPermitGate
 from miku.authorization.permits import PermitService, SecretRegistry
 from miku.authorization.recovery import recover_interrupted_boot
 from miku.authorization.service import ToolExecutor
-from miku.config import ConfigurationError, load_settings
+from miku.config import ConfigurationError, load_private_settings
 from miku.control_api.app import (
     CONTROL_PORT,
     LOOPBACK,
@@ -149,11 +149,13 @@ def main() -> int:
     args = parser.parse_args()
     configure_logging()
     try:
-        settings = load_settings(args.config)
+        # AUD-06: the file holds the MCP bearer token, so it is refused unless
+        # only its owner can access it — validated before anything is parsed.
+        settings = load_private_settings(args.config)
         if settings.mcp_bearer_token is None:
             raise ConfigurationError("Configuration is unavailable or invalid")
-    except ConfigurationError:
-        log_event(LogEvent.CONFIGURATION_REJECTED, level=logging.ERROR)
+    except ConfigurationError as error:
+        log_event(LogEvent.CONFIGURATION_REJECTED, reason_code=error.code, level=logging.ERROR)
         return 2
     configure_logging(settings.log_level)
     store = None

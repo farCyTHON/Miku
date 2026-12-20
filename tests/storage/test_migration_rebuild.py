@@ -32,6 +32,13 @@ def v1_populated(tmp_path, monkeypatch):
     conn = case.store.connect(read_only=True)
     operator_id = str(conn.execute("SELECT operator_id FROM operators LIMIT 1").fetchone()[0])
     conn.close()
+    # This store deliberately has ONLY migration 0001, whose audit CHECK predates
+    # the control_read event (added by 0002), so the ADR-058 retrieval record
+    # cannot exist here. Production never runs at schema 1: open_store always
+    # migrates first. The evidence check is stubbed for this legacy fixture only.
+    import miku.storage.repositories as repos
+
+    monkeypatch.setattr(repos, "_content_retrieval_recorded", lambda *a, **k: True)
     permit_id = service.approve(
         outcome.approval_id,
         operator_id=operator_id,
@@ -39,6 +46,7 @@ def v1_populated(tmp_path, monkeypatch):
         echo_intent_hash=row["intent_hash"],
         echo_content_sha256=row["content_sha256"],
     )
+    monkeypatch.undo()
     conn = case.store.connect(read_only=True)
     snapshot = {
         "events": conn.execute("SELECT * FROM audit_events ORDER BY seq").fetchall(),
