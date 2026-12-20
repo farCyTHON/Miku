@@ -11,6 +11,7 @@ from miku.control_api.auth import AuthError, AuthFailure, LoginRateLimiter, auth
 from miku.domain.operators import OPERATOR_SESSION_IDLE_MS, credential_digest
 from miku.storage.repositories import disable_operator, get_operator
 from tests.control.support import composition
+from tests.windows_acl_support import write_private_config
 
 
 @pytest.fixture()
@@ -122,10 +123,11 @@ def test_operator_cli_add_and_disable(tmp_path):
     case, boot, registry, service, credentials = composition(tmp_path)
     case.close()  # the CLI must acquire the instance lock: gateway stopped
     config = tmp_path / "config.toml"
-    config.write_text(
+    write_private_config(
+        config,
         f'mcp_bearer_token = "{token_urlsafe(32)}"\n'
         f'workspace_root = "{str(case.root).replace(chr(92), "/")}"\n'
-        f'state_dir = "{str(case.state_dir).replace(chr(92), "/")}"\n'
+        f'state_dir = "{str(case.state_dir).replace(chr(92), "/")}"\n',
     )
     result = subprocess.run(
         [
@@ -188,10 +190,11 @@ def test_provisioning_while_gateway_running_refused(tmp_path):
     case, boot, registry, service, credentials = composition(tmp_path)
     # The store is open (gateway running): the CLI must fail to take the lock.
     config = tmp_path / "config.toml"
-    config.write_text(
+    write_private_config(
+        config,
         f'mcp_bearer_token = "{token_urlsafe(32)}"\n'
         f'workspace_root = "{str(case.root).replace(chr(92), "/")}"\n'
-        f'state_dir = "{str(case.state_dir).replace(chr(92), "/")}"\n'
+        f'state_dir = "{str(case.state_dir).replace(chr(92), "/")}"\n',
     )
     result = subprocess.run(
         [

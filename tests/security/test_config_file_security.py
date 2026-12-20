@@ -21,6 +21,11 @@ from miku.config import (
     load_private_settings,
     read_private_config_bytes,
 )
+from tests.windows_acl_support import (
+    secure_private_directory_for_inheritance,
+    secure_private_file,
+    write_private_config,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL semantics")
 
@@ -36,19 +41,23 @@ def _icacls(path: Path, *arguments: str) -> None:
 
 
 def _write_config(directory: Path, token: str | None = None) -> tuple[Path, str]:
+    """A secured configuration: fixtures must never depend on inherited temp ACLs.
+
+    On a workstation the temp tree grants the user explicitly, but CI runner
+    profiles may not — several tests below exercise validation stages ordered
+    after the permission check, so their files must be genuinely private.
+    """
     token = token if token is not None else token_urlsafe(32)
     path = directory / "miku.toml"
-    path.write_text(
+    write_private_config(
+        path,
         f'workspace_root = "workspace"\nstate_dir = "state"\nmcp_bearer_token = "{token}"\n',
-        encoding="utf-8",
     )
     return path, token
 
 
 def _private(path: Path) -> None:
-    from miku.storage._win32 import current_user_sid
-
-    _icacls(path, "/inheritance:r", "/grant:r", f"*{current_user_sid()}:F")
+    secure_private_file(path)
 
 
 def _code(path: Path) -> str | None:
@@ -71,10 +80,27 @@ def test_explicitly_private_file_loads(tmp_path):
     assert settings.workspace_root == tmp_path / "workspace"
 
 
-def test_file_inheriting_a_private_profile_directory_loads(tmp_path):
-    """The common case: a file under the user's own profile, ACL untouched."""
-    path, _token = _write_config(tmp_path)
-    assert load_private_settings(path).mcp_bearer_token is not None
+def test_file_inheriting_compliant_parent_entries_loads(tmp_path):
+    """Inherited entries are accepted when their trustees are restricted.
+
+    The machine's own temp tree is not evidence either way — a workstation
+    profile grants the user while a provisioned CI profile may not — so the
+    parent is secured with inheritable entries and the file inside is left
+    completely untouched, proving acceptance comes from compliant inheritance
+    rather than explicit per-file grants or machine posture.
+    """
+    directory = tmp_path / "operator-private"
+    directory.mkdir()
+    secure_private_directory_for_inheritance(directory)
+    token = token_urlsafe(32)
+    path = directory / "miku.toml"
+    path.write_text(
+        f'workspace_root = "workspace"\nstate_dir = "state"\nmcp_bearer_token = "{token}"\n',
+        encoding="utf-8",
+    )
+    settings = load_private_settings(path)
+    assert settings.mcp_bearer_token is not None
+    assert settings.mcp_bearer_token.get_secret_value() == token
 
 
 def test_relative_path_is_accepted_and_resolved_without_following_links(tmp_path, monkeypatch):
@@ -150,6 +176,8 @@ def test_symlink_to_a_private_file_is_refused(tmp_path):
 def test_oversized_file_is_refused_before_parsing(tmp_path):
     path = tmp_path / "miku.toml"
     path.write_bytes(b"#" * (MAX_CONFIG_FILE_BYTES + 1))
+    # Secured so the size check — ordered after the permission check — is what fires.
+    secure_private_file(path)
     assert _code(path) == "config_file_size"
 
 

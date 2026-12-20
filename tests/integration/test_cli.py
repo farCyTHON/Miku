@@ -3,6 +3,8 @@ import os
 import subprocess
 import sys
 
+from tests.windows_acl_support import secure_private_file, write_private_config
+
 
 def run_cli(directory, *args):
     environment = os.environ.copy()
@@ -35,7 +37,7 @@ def test_installed_command_reports_inactive_foundation_without_creating_data(tmp
 
 def test_invalid_config_stops_startup_without_leaking_values(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text('host = "SECRET_CANARY"\n', encoding="utf-8")
+    write_private_config(config, 'host = "SECRET_CANARY"\n')
     result = run_cli(tmp_path, "--config", str(config))
     assert result.returncode == 2
     assert result.stdout == ""
@@ -75,15 +77,15 @@ def run_server_cli(directory, *args):
 
 def test_mcp_server_requires_explicit_high_entropy_bearer_token(tmp_path):
     config = tmp_path / "server.toml"
-    config.write_text('workspace_root = "workspace"\nstate_dir = "state"\n', encoding="utf-8")
+    write_private_config(config, 'workspace_root = "workspace"\nstate_dir = "state"\n')
     result = run_server_cli(tmp_path, "--config", str(config))
     assert result.returncode == 2
     assert result.stdout == ""
     assert json.loads(result.stderr)["event"] == "configuration_rejected"
 
-    config.write_text(
+    write_private_config(
+        config,
         'workspace_root = "workspace"\nstate_dir = "state"\nmcp_bearer_token = "short"\n',
-        encoding="utf-8",
     )
     result = run_server_cli(tmp_path, "--config", str(config))
     assert result.returncode == 2
@@ -98,13 +100,14 @@ def write_policy_for_cli(tmp_path):
         ' resource == Workspace::"demo-workspace");\n',
         encoding="utf-8",
     )
+    secure_private_file(policies)
     return policies
 
 
 def test_status_command_reports_cedar_posture_with_revision(tmp_path):
     config = tmp_path / "config.toml"
     policies = write_policy_for_cli(tmp_path)
-    config.write_text(f'policy_policies_path = "{policies.as_posix()}"\n', encoding="utf-8")
+    write_private_config(config, f'policy_policies_path = "{policies.as_posix()}"\n')
     result = run_cli(tmp_path, "--config", str(config))
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
@@ -134,7 +137,8 @@ def test_status_command_reports_invalid_policy_safely(tmp_path):
     config = tmp_path / "config.toml"
     policies = tmp_path / "policies.cedar"
     policies.write_text("not valid cedar {{{\n", encoding="utf-8")
-    config.write_text(f'policy_policies_path = "{policies.as_posix()}"\n', encoding="utf-8")
+    secure_private_file(policies)
+    write_private_config(config, f'policy_policies_path = "{policies.as_posix()}"\n')
     result = run_cli(tmp_path, "--config", str(config))
     assert result.returncode == 2
     output = json.loads(result.stdout)
@@ -144,9 +148,9 @@ def test_status_command_reports_invalid_policy_safely(tmp_path):
 
 def test_status_command_missing_policy_file_is_error_posture(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text(
+    write_private_config(
+        config,
         f'policy_policies_path = "{(tmp_path / "absent.cedar").as_posix()}"\n',
-        encoding="utf-8",
     )
     result = run_cli(tmp_path, "--config", str(config))
     assert result.returncode == 2

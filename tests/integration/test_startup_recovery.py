@@ -10,14 +10,15 @@ if sys.platform != "win32":
 
 import miku.server_cli as server_cli
 from miku.authorization.recovery import RecoveryError, RecoveryFailure
+from tests.windows_acl_support import write_private_config
 
 
 def write_server_config(tmp_path):
     config = tmp_path / "server.toml"
     token = token_urlsafe(32)
-    config.write_text(
+    write_private_config(
+        config,
         f'workspace_root = "workspace"\nstate_dir = "state"\nmcp_bearer_token = "{token}"\n',
-        encoding="utf-8",
     )
     return config
 

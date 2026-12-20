@@ -23,6 +23,7 @@ from miku.authorization.recovery import RecoveryError, RecoveryFailure
 from miku.policy.cedar import CedarPolicyBundle, CedarPolicyEngine, default_schema_text
 from miku.storage.database import open_store
 from tests.permit_support import permit_case, permit_id_for_approval
+from tests.windows_acl_support import secure_private_file, write_private_config
 
 POLICIES_V1 = """permit (
   principal == Agent::"demo-agent",
@@ -51,12 +52,12 @@ permit (
 
 def write_config(tmp_path, policies) -> object:
     config = tmp_path / "server.toml"
-    config.write_text(
+    write_private_config(
+        config,
         'workspace_root = "workspace"\n'
         'state_dir = "state"\n'
         f'mcp_bearer_token = "{token_urlsafe(32)}"\n'
         f'policy_policies_path = "{policies.as_posix()}"\n',
-        encoding="utf-8",
     )
     return config
 
@@ -64,6 +65,7 @@ def write_config(tmp_path, policies) -> object:
 def write_policies(tmp_path, text: str = POLICIES_V1):
     policies = tmp_path / "policies.cedar"
     policies.write_text(text, encoding="utf-8")
+    secure_private_file(policies)
     return policies
 
 
@@ -134,6 +136,7 @@ def test_changed_policy_produces_new_boot_revision(tmp_path, monkeypatch):
     assert run_main(monkeypatch, config)[0] == 0
     # Operator edits the policy bundle; restart must bind the new revision.
     policies.write_text(POLICIES_V2, encoding="utf-8")
+    secure_private_file(policies)
     assert run_main(monkeypatch, config)[0] == 0
     rows = boot_rows(tmp_path)
     assert len(rows) == 2

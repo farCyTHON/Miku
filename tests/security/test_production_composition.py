@@ -19,6 +19,7 @@ from miku.authorization.deferred import DeferredPermitGate
 from miku.authorization.service import ToolExecutor
 from miku.config import Settings
 from miku.policy.deny import DenyAllPolicyEngine
+from tests.windows_acl_support import secure_private_file, write_private_config
 
 
 def test_executor_default_is_deny_all():
@@ -60,7 +61,7 @@ def _write_config(tmp_path: Path, *, policy_lines: list[str] | None = None) -> P
     ]
     lines.extend(policy_lines or [])
     config = tmp_path / "miku.toml"
-    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_private_config(config, "\n".join(lines) + "\n")
     return config
 
 
@@ -71,6 +72,7 @@ def _write_valid_policy(tmp_path: Path, workspace_id: str = "demo-workspace") ->
         f' resource == Workspace::"{workspace_id}");\n',
         encoding="utf-8",
     )
+    secure_private_file(policies)
     return policies
 
 
@@ -199,6 +201,7 @@ def test_invalid_cedar_syntax_refuses_startup_before_listener(tmp_path, monkeypa
         pytest.skip("The handle backend currently supports Windows x64/local NTFS only")
     policies = tmp_path / "policies.cedar"
     policies.write_text("this is not cedar syntax at all {{{\n", encoding="utf-8")
+    secure_private_file(policies)
     config = _write_config(
         tmp_path, policy_lines=[f'policy_policies_path = "{policies.as_posix()}"']
     )
@@ -217,6 +220,7 @@ def test_unknown_workspace_in_policy_refuses_startup(tmp_path, monkeypatch):
         ' resource == Workspace::"somebody-elses-workspace");\n',
         encoding="utf-8",
     )
+    secure_private_file(policies)
     config = _write_config(
         tmp_path, policy_lines=[f'policy_policies_path = "{policies.as_posix()}"']
     )

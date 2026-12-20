@@ -3,11 +3,13 @@ import json
 
 from miku.demo.client import run_demo
 from tests.conftest import gateway_case
+from tests.windows_acl_support import write_private_config
 
 
 def write_demo_config(case, directory):
     config = directory / "demo.toml"
-    config.write_text(
+    write_private_config(
+        config,
         "\n".join(
             [
                 f"port = {case.settings.port}",
@@ -17,7 +19,6 @@ def write_demo_config(case, directory):
             ]
         )
         + "\n",
-        encoding="utf-8",
     )
     return config
 

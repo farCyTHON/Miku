@@ -43,6 +43,7 @@ from miku.control_api.app import CONTROL_PORT
 from miku.domain.operators import credential_digest
 from miku.storage.database import open_store
 from miku.storage.repositories import add_operator
+from tests.windows_acl_support import secure_private_file, write_private_config
 
 if sys.platform != "win32":
     pytest.skip("startup composition requires Windows", allow_module_level=True)
@@ -71,11 +72,17 @@ def write_production_config(tmp_path: Path, *, port: int, token: str) -> tuple[P
     # mkdir, so the directory is part of the workspace fixture — exactly as the
     # cedar lifecycle suites arrange it.
     (tmp_path / "workspace" / "drafts").mkdir(exist_ok=True)
-    (tmp_path / "state").mkdir(exist_ok=True)
+    # The state directory is deliberately NOT pre-created: open_store creates a
+    # missing state directory through the production create_private_directory
+    # path, so its owner-only DACL is genuine rather than inherited from the
+    # test harness's temporary tree (whose profile-dependent ACEs are rejected
+    # by the owner-only validation).
     policies = tmp_path / "policies.cedar"
     policies.write_text(FIXTURE_POLICIES, encoding="utf-8")
+    secure_private_file(policies)
     config = tmp_path / "server.toml"
-    config.write_text(
+    write_private_config(
+        config,
         "\n".join(
             [
                 'workspace_root = "workspace"',
@@ -88,7 +95,6 @@ def write_production_config(tmp_path: Path, *, port: int, token: str) -> tuple[P
             ]
         )
         + "\n",
-        encoding="utf-8",
     )
     return config, policies
 

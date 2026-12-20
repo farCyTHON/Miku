@@ -8,6 +8,7 @@ from miku.authorization.service import ToolExecutor
 from miku.config import load_settings
 from miku.workspace.errors import WorkspaceError
 from miku.workspace.sandbox import RestrictedWorkspace
+from tests.windows_acl_support import write_private_config
 
 
 @pytest.mark.parametrize("tool", ["list_files", "read_file", "write_file"])
@@ -150,7 +151,7 @@ def test_config_does_not_resolve_away_a_workspace_junction(workspace_case):
     link = case.root.parent / "config-link"
     _winapi.CreateJunction(str(case.outside), str(link))
     config = case.root.parent / "config.toml"
-    config.write_text('workspace_root = "config-link"\nstate_dir = "state"\n', encoding="utf-8")
+    write_private_config(config, 'workspace_root = "config-link"\nstate_dir = "state"\n')
     settings = load_settings(config)
     assert settings.workspace_root == link
     with pytest.raises(WorkspaceError):

@@ -21,12 +21,20 @@ from miku.policy.bundle_files import (
     read_validated_policy_text,
 )
 from miku.policy.cedar import MAX_BUNDLE_TEXT_BYTES
+from tests.windows_acl_support import (
+    secure_private_directory_for_inheritance,
+    secure_private_file,
+)
 
 VALID_POLICY = "permit(principal, action, resource);\n"
 
 
 def write_policy(path: Path, text: str = VALID_POLICY) -> Path:
+    """Write and secure: validation stages ordered after the permission check
+    must be reached for their own reason, never because inheritance happened
+    to be compliant on this machine."""
     path.write_text(text, encoding="utf-8", newline="")
+    secure_private_file(path)
     return path
 
 
@@ -38,6 +46,7 @@ def test_valid_file_reads_canonical_text(tmp_path):
 def test_crlf_is_canonicalized_to_lf(tmp_path):
     target = tmp_path / "policies.cedar"
     target.write_bytes(b"permit(principal, action, resource);\r\n// comment\r\n")
+    secure_private_file(target)
     text = read_validated_policy_text(target)
     assert "\r" not in text
     assert text == "permit(principal, action, resource);\n// comment\n"
@@ -58,6 +67,7 @@ def test_directory_is_rejected_as_type(tmp_path):
 def test_oversized_file_is_rejected(tmp_path):
     target = tmp_path / "policies.cedar"
     target.write_bytes(b"a" * (MAX_BUNDLE_TEXT_BYTES + 1))
+    secure_private_file(target)
     with pytest.raises(PolicyFileError) as error:
         read_validated_policy_text(target)
     assert error.value.code == "policy_file_size"
@@ -66,12 +76,14 @@ def test_oversized_file_is_rejected(tmp_path):
 def test_exact_size_limit_is_accepted(tmp_path):
     target = tmp_path / "policies.cedar"
     target.write_bytes(b"a" * MAX_BUNDLE_TEXT_BYTES)
+    secure_private_file(target)
     assert len(read_validated_policy_text(target)) == MAX_BUNDLE_TEXT_BYTES
 
 
 def test_invalid_utf8_is_rejected(tmp_path):
     target = tmp_path / "policies.cedar"
     target.write_bytes(b"permit(\xff\xfe);")
+    secure_private_file(target)
     with pytest.raises(PolicyFileError) as error:
         read_validated_policy_text(target)
     assert error.value.code == "policy_file_encoding"
@@ -82,14 +94,21 @@ def test_utf8_bom_is_strictly_preserved_not_decoded_away(tmp_path):
     # engine treats bundle bytes exactly; validation must not silently strip.
     target = tmp_path / "policies.cedar"
     target.write_bytes(b"\xef\xbb\xbf" + VALID_POLICY.encode())
+    secure_private_file(target)
     assert read_validated_policy_text(target) == "﻿" + VALID_POLICY
 
 
-def test_owner_only_acl_file_is_accepted(tmp_path):
-    target = write_policy(tmp_path / "policies.cedar")
-    # tmp_path lives in the user profile; inherited DACL entries are restricted
-    # to the owner, SYSTEM and Administrators — the same acceptance the state
-    # directory relies on.
+def test_inherited_compliant_acl_file_is_accepted(tmp_path):
+    # Inherited entries are accepted when their trustees are restricted — the
+    # acceptance the state directory relies on. The machine's own temp tree is
+    # not evidence either way (a provisioned CI profile may not grant the user
+    # explicitly), so the parent is secured with inheritable entries and the
+    # file inside is left completely untouched.
+    directory = tmp_path / "operator-private"
+    directory.mkdir()
+    secure_private_directory_for_inheritance(directory)
+    target = directory / "policies.cedar"
+    target.write_text(VALID_POLICY, encoding="utf-8", newline="")
     assert read_validated_policy_text(target) == VALID_POLICY
 
 
@@ -204,6 +223,7 @@ def test_read_validated_policy_files_reads_both(tmp_path):
     policies = write_policy(tmp_path / "policies.cedar")
     schema = tmp_path / "schema.cedarschema"
     schema.write_text("entity Agent;\n", encoding="utf-8")
+    secure_private_file(schema)
     result = read_validated_policy_files(policies, schema)
     assert result.policies_text == VALID_POLICY
     assert result.schema_text == "entity Agent;\n"

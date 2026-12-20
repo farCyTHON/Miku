@@ -25,6 +25,7 @@ if sys.platform != "win32":
 
 import miku.server_cli as server_cli
 from miku.control_api.app import CONTROL_PORT
+from tests.windows_acl_support import secure_private_file, write_private_config
 
 POLICIES = """permit (
   principal == Agent::"demo-agent",
@@ -45,13 +46,14 @@ def write_config(tmp_path: Path, policies=None, *, port: int = 8765) -> Path:
     if policies is not None:
         lines.append(f'policy_policies_path = "{policies.as_posix()}"')
     config = tmp_path / "server.toml"
-    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_private_config(config, "\n".join(lines) + "\n")
     return config
 
 
 def write_policies(tmp_path: Path) -> Path:
     policies = tmp_path / "policies.cedar"
     policies.write_text(POLICIES, encoding="utf-8")
+    secure_private_file(policies)
     return policies
 
 

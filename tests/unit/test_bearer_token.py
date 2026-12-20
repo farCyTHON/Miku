@@ -9,6 +9,7 @@ from pydantic import SecretStr, ValidationError
 
 from miku.config import ConfigurationError, Settings, is_bearer_token_syntax, load_settings
 from miku.gateway.server import LocalBearerTokenVerifier
+from tests.windows_acl_support import write_private_config
 
 VALID = "Abcdefghijklmnop_qrstuvwxyz-0123456789"  # 38 URL-safe chars, many distinct
 
@@ -74,8 +75,9 @@ def test_configured_tokens_outside_the_grammar_are_rejected(tmp_path, token):
 def test_non_ascii_configured_token_fails_startup_without_echo(tmp_path):
     token = "\u00e9" * 20 + VALID
     config = tmp_path / "miku.toml"
-    config.write_text(
-        f'workspace_root = "w"\nstate_dir = "s"\nmcp_bearer_token = "{token}"\n', encoding="utf-8"
+    write_private_config(
+        config,
+        f'workspace_root = "w"\nstate_dir = "s"\nmcp_bearer_token = "{token}"\n',
     )
     with pytest.raises(ConfigurationError) as error:
         load_settings(config)
