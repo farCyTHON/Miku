@@ -10,8 +10,10 @@ executor boundary, which this plane cannot reach.
 
 import contextlib
 import json
+import logging
 import sqlite3
-from typing import Final
+from collections.abc import MutableMapping
+from typing import Any, Final
 
 from starlette.applications import Starlette
 from starlette.requests import ClientDisconnect, Request
@@ -53,8 +55,9 @@ from miku.domain.operators import (
     session_token_digest,
 )
 from miku.domain.permits import BootState
+from miku.logging import LogEvent, log_event
 from miku.storage.database import StateStore
-from miku.storage.errors import StoreError
+from miku.storage.errors import StoreError, StoreFailure
 from miku.storage.repositories import (
     SessionAuthentication,
     annotate_attempt_operator,
@@ -75,6 +78,13 @@ LOOPBACK: Final = "127.0.0.1"
 def _error(status: int, code: str) -> JSONResponse:
     """Every control-plane error is a closed code; never exception text."""
     return JSONResponse({"error": code}, status_code=status)
+
+
+def _store_failure(error: StoreError) -> JSONResponse:
+    """A caller's malformed filter or cursor is a 400, never a false store outage."""
+    if error.code is StoreFailure.INVALID_INPUT:
+        return _error(400, "invalid_request")
+    return _error(500, "store_unavailable")
 
 
 class ControlContext:
@@ -106,19 +116,29 @@ def _audit(
     approval_id: str | None = None,
     permit_id: str | None = None,
 ) -> None:
-    """One standalone control-plane audit event in its own write transaction."""
-    with ctx.store.write_tx() as conn:
-        append_event(
-            conn,
-            at=ctx.store.now_ms(),
-            boot_id=ctx.boot.boot_id,
-            event_type=event_type,
-            actor_kind=ActorKind.OPERATOR,
-            payload=payload,  # type: ignore[arg-type]
-            actor_id=actor_id,
-            approval_id=approval_id,
-            permit_id=permit_id,
-        )
+    """One standalone control-plane audit event in its own write transaction.
+
+    Every failure surfaces as a closed ``StoreError`` — a busy or failing
+    database must reach the endpoints' ``except StoreError`` handling, never
+    escape as a raw driver exception.
+    """
+    try:
+        with ctx.store.write_tx() as conn:
+            append_event(
+                conn,
+                at=ctx.store.now_ms(),
+                boot_id=ctx.boot.boot_id,
+                event_type=event_type,
+                actor_kind=ActorKind.OPERATOR,
+                payload=payload,  # type: ignore[arg-type]
+                actor_id=actor_id,
+                approval_id=approval_id,
+                permit_id=permit_id,
+            )
+    except StoreError:
+        raise
+    except Exception:
+        raise StoreError(StoreFailure.AUDIT_UNAVAILABLE) from None
 
 
 def _deny(
@@ -305,8 +325,8 @@ async def get_approvals(request: Request) -> Response:
         _read_audit(
             ctx, resource=ControlResource.APPROVALS, count=len(rows), actor_id=session.operator_id
         )
-    except StoreError:
-        return _error(500, "store_unavailable")
+    except StoreError as store_error:
+        return _store_failure(store_error)
     return JSONResponse({"approvals": [_approval_metadata(row) for row in rows]})
 
 
@@ -344,6 +364,11 @@ async def get_approval_content(request: Request) -> Response:
         content, digest = ctx.service.read_pending_content(approval_id)
     except ApprovalServiceError as service_error:
         if service_error.code is ApprovalFailure.NOT_FOUND:
+            return _error(404, "not_found")
+        return _error(500, "store_unavailable")
+    except StoreError as store_error:
+        # A malformed identifier names no approval; anything else is an outage.
+        if store_error.code is StoreFailure.INVALID_INPUT:
             return _error(404, "not_found")
         return _error(500, "store_unavailable")
     try:
@@ -520,8 +545,8 @@ async def get_permits(request: Request) -> Response:
         _read_audit(
             ctx, resource=ControlResource.PERMITS, count=len(rows), actor_id=session.operator_id
         )
-    except StoreError:
-        return _error(500, "store_unavailable")
+    except StoreError as store_error:
+        return _store_failure(store_error)
     return JSONResponse({"permits": [{key: value for key, value in row.items()} for row in rows]})
 
 
@@ -650,6 +675,45 @@ class HostOriginGuard:
         await self._app(scope, receive, send)
 
 
+class ClosedFailureBoundary:
+    """Pure ASGI middleware: no unexpected failure leaves the control plane raw.
+
+    Endpoints map every anticipated failure to a closed code. This boundary is
+    the backstop for the unanticipated one: the client receives the closed
+    ``internal_error`` (through ``_unhandled`` when no response has started),
+    the exception is consumed here so the server's own logger never formats a
+    traceback or exception text, and the only diagnostic is one allowlisted
+    Miku log event carrying no detail.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        started = False
+
+        async def tracked(message: MutableMapping[str, Any]) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self._app(scope, receive, tracked)
+        except Exception:
+            log_event(LogEvent.CONTROL_REQUEST_FAILED, level=logging.ERROR)
+            if not started:
+                await _error(500, "internal_error")(scope, receive, send)
+
+
+async def _unhandled(request: Request, exc: Exception) -> Response:
+    """Starlette's last-resort handler: the closed code instead of plain text."""
+    return _error(500, "internal_error")
+
+
 def create_control_app(
     store: StateStore,
     boot: BootState,
@@ -685,7 +749,7 @@ def create_control_app(
         Route("/control/v1/audit", get_audit, methods=["GET"]),
         Route("/control/v1/audit/verify", get_audit_verify, methods=["GET"]),
     ]
-    application = Starlette(routes=routes)
+    application = Starlette(routes=routes, exception_handlers={Exception: _unhandled})
     application.state.ctx = ctx
     application.state.port = port
     return application
@@ -693,7 +757,7 @@ def create_control_app(
 
 def control_asgi_app(application: Starlette) -> HostOriginGuard:
     """The servable ASGI composition: the app behind its exact Host/Origin guard."""
-    return HostOriginGuard(application, port=int(application.state.port))
+    return HostOriginGuard(ClosedFailureBoundary(application), port=int(application.state.port))
 
 
 def validate_loopback_binding(host: str) -> str:

@@ -156,7 +156,7 @@ def current_user_sid() -> str:
 
 
 def acl_is_owner_only(path: Path) -> bool:
-    """True only if every DACL entry is an allow for the user, SYSTEM or Administrators.
+    """True only if the owner and every DACL entry are the user, SYSTEM or Administrators.
 
     Inherited entries are accepted when their trustees are restricted, because the
     inheritance source is the same user's own profile tree; any other trustee
@@ -194,6 +194,11 @@ def acl_is_owner_only(path: Path) -> bool:
             return False
         allowed = {user, _SYSTEM_SID, _ADMINISTRATORS_SID}
         owner_sid = _string_sid(owner.value)
+        # The owner always holds implicit READ_CONTROL and WRITE_DAC, so a
+        # restrictive DACL on an object owned by anyone else proves nothing:
+        # that owner can rewrite the DACL the moment after this check.
+        if owner_sid not in allowed:
+            return False
         # OWNER RIGHTS is a pseudo-SID resolved to the object's owner at access
         # time; it is acceptable only when the owner is itself a restricted SID.
         if owner_sid in allowed:

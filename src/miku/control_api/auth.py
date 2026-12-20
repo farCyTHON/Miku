@@ -79,6 +79,7 @@ class LoginRateLimiter:
         self._limit = limit
         self._window = window
         self._clock: object = clock
+        self._episode_audited = False
 
     def _now(self) -> float:
         return float(self._clock())  # type: ignore[operator]
@@ -89,7 +90,24 @@ class LoginRateLimiter:
             horizon = self._now() - self._window
             while self._failures and self._failures[0] < horizon:
                 self._failures.popleft()
-            return len(self._failures) >= self._limit
+            saturated = len(self._failures) >= self._limit
+            if not saturated:
+                self._episode_audited = False
+            return saturated
+
+    def claim_episode_audit(self) -> bool:
+        """True exactly once per saturation episode.
+
+        Rate-limited rejections are reachable without any credential. Auditing
+        every one let an unauthenticated local caller append durable events
+        and take the store write lock without bound; one marker per episode
+        keeps the evidence and bounds the growth.
+        """
+        with self._lock:
+            if self._episode_audited:
+                return False
+            self._episode_audited = True
+            return True
 
     def record_failure(self) -> None:
         with self._lock:
@@ -98,6 +116,7 @@ class LoginRateLimiter:
     def record_success(self) -> None:
         with self._lock:
             self._failures.clear()
+            self._episode_audited = False
 
 
 @dataclass(frozen=True)
@@ -117,11 +136,14 @@ def login(
 
     Every outcome is audited in the same transaction as any state it writes:
     success inserts the session row; failure inserts no row. Rate limiting is
-    enforced before the credential comparison and is itself audited.
+    enforced before the credential comparison and is itself audited, once per
+    saturation episode.
     """
     from miku.storage.repositories import _store_error  # closed-error mapping, same package
 
     if limiter.limited():
+        if not limiter.claim_episode_audit():
+            raise AuthError(AuthFailure.RATE_LIMITED)
         try:
             with store.write_tx() as conn:
                 append_event(

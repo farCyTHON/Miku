@@ -115,15 +115,18 @@ the demonstration needs (e.g. `approver,auditor`).
 7. **Review the exact write before deciding:**
    `GET /control/v1/approvals/{id}/content` (approver-only) returns the exact
    pending bytes and their domain-separated digest. Verify the digest
-   independently if the demonstration calls for it. This retrieval is what the
-   echo binding exists for: approval is impossible without it.
+   independently if the demonstration calls for it. Always perform this step:
+   the system does not force it. The two echo values are also present in the
+   approval metadata, so the echo proves *which* request is being decided,
+   not that its content was read.
 8. **Approve or reject with both echoes.** Approval:
    `POST /control/v1/approvals/{id}/approve` with body
    `{"intent_hash": "...", "content_sha256": "..."}` copied exactly from the
    metadata and content responses. Rejection adds a closed `reason_code` (one
    of `content_unsafe`, `path_unsafe`, `intent_suspicious`,
-   `no_longer_needed`). A wrong echo changes nothing and returns 409 — blind
-   approval is structurally impossible.
+   `no_longer_needed`). A wrong echo changes nothing and returns 409, so a
+   decision can never land on a request other than the one named. Reviewing
+   the content first remains the approver's responsibility (step 7).
 9. **Let the original MCP session redeem.** The permit binds the exact agent,
    session, workspace, policy revision, and canonical arguments. The demo
    client simply repeats the identical `write_file` call through the *same*

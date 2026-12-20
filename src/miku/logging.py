@@ -20,6 +20,7 @@ class LogEvent(StrEnum):
     RECOVERY_ALERT = "recovery_alert"
     CONTROL_PLANE_TERMINATED = "control_plane_terminated"
     CONTROL_PLANE_SHUTDOWN_INCOMPLETE = "control_plane_shutdown_incomplete"
+    CONTROL_REQUEST_FAILED = "control_request_failed"
 
 
 class LogPayload(StrictModel):

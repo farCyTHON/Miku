@@ -90,6 +90,18 @@ import pytest
 # execution semantics, and no security-domain invariant — it is audit-only
 # evidence — so implementation.version stays 2 and the manifest is unchanged,
 # consistent with every prior in-series remediation precedent.
+# Security audit M0-M4.7 (ADR-057): control_api/app.py is re-baselined for the
+# closed failure boundary, the closed mapping of audit-append driver failures,
+# the not_found mapping of a malformed approval id on the content endpoint and
+# the invalid_request mapping of invalid listing filters (AUD-01, AUD-05);
+# control_api/auth.py for auditing a rate-limited rejection once per saturation
+# episode (AUD-02); logging.py for the closed control_request_failed event.
+# storage/_win32.py is ADDED to the reviewed set: acl_is_owner_only is the
+# enforcement point for the state directory and policy files and now also
+# verifies the object's owner (AUD-03), so later changes to it must trip
+# review. No tool contract, permit, approval, execution or audit-chain
+# semantics changed, so implementation.version stays 2 and the manifest is
+# unchanged.
 # Recompute with LF normalization when a reviewed change lands.
 EXPECTED_HASHES: dict[str, str] = {
     "src/miku/audit/chain.py": (
@@ -111,10 +123,13 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:09a87dd36babbf939c3312f0cf30f20e84ab249fde34519663e9f5ad236956ec"
     ),
     "src/miku/logging.py": (
-        "sha256:f3a0b5f539594accffd59b772eb6fe2e36fc2e9fc30f17b5d422d8fbfacf19bd"
+        "sha256:3cd7bee29e9449c55b8216349d5b7596b4ba81587b99155da033d0e75eec2f76"
     ),
     "src/miku/policy/bundle_files.py": (
         "sha256:eca62c5f042b658e8773d1a9e3ef6aa822b3d77814050e123b99d3e3696e0f83"
+    ),
+    "src/miku/storage/_win32.py": (
+        "sha256:701f363b1a0bd6bc9f1bb56a3c1fb5db4c520262dfda5ed1c0c174892748ab08"
     ),
     "src/miku/storage/repositories.py": (
         "sha256:7c07603452bc44cdfee428557a17c7b80469bebac3950150f38ac527bbdd88c6"
@@ -132,10 +147,10 @@ EXPECTED_HASHES: dict[str, str] = {
         "sha256:6a791baa3e8fb453d5d78cb8a756173327f2deb27d757282dbb82596113e09fb"
     ),
     "src/miku/control_api/app.py": (
-        "sha256:b423657b3ea5cdf62cac4c86d89d986b2b9f9e2d85c3de4d179dc0654a093b7a"
+        "sha256:df7db84167ac4cb041e76e1c2663b04068107046ff2e2a7b8556803201e05658"
     ),
     "src/miku/control_api/auth.py": (
-        "sha256:0067d8c322e3d042810944c089818c65ff551e50cfe3e42d60c2689646355d40"
+        "sha256:5d520bd2755c3a61f432942ec25718079cfe67efe53e29a0e7ca72bb93d56a73"
     ),
     "src/miku/gateway/server.py": (
         "sha256:7e827b25b1e1f408e68dce1de03d27f24b1299236a6ff944401bda52543f3f3a"
