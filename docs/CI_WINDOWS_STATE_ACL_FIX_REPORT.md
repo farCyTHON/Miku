@@ -23,7 +23,7 @@ All five affected files build their server compositions through the shared
 
 ```python
 state = tmp_path / "state"
-state.mkdir()          # <-- the defect
+state.mkdir()  # <-- the defect
 ```
 
 The state directory was **pre-created with a plain `mkdir()`** before
